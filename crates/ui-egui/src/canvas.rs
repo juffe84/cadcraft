@@ -1477,6 +1477,7 @@ fn paint_canvas(frame: CanvasPaint<'_>) {
     crate::road_design::paint_preview(app, painter, |p| Some(xf.to_screen(p.xy())));
     crate::junction::paint_preview(app, painter, |p| Some(xf.to_screen(p.xy())));
     crate::surface_editor::paint_sources(app, painter, |p| Some(xf.to_screen(p.xy())));
+    crate::survey_calc::paint_preview(app, painter, |p| Some(xf.to_screen(p.xy())));
     paint_pointer_overlay(
         &mut CanvasPaint {
             app,

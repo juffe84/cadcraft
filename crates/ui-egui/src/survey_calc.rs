@@ -1,11 +1,16 @@
 //! Baseline & polar coordinate calculation panel (`Tools > Inquiry > Baseline Calculation`).
 
+use cadcraft_geom::Vec3;
+use cadcraft_geom::survey::Baseline;
+use egui::{Pos2, Stroke};
 use serde_json::{Value, json};
 
 use crate::{CadApp, i18n::t, theme::Tokens};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum PickTarget {
+    LineP1,
+    LineP2,
     P1,
     P2,
     Target,
@@ -64,6 +69,7 @@ impl LockParam {
 
 pub(crate) struct State {
     uid: u64,
+    has_baseline: bool,
     p1: [String; 3],
     p2: [String; 3],
     target: [String; 3],
@@ -92,6 +98,7 @@ impl State {
     fn new(uid: u64) -> Self {
         Self {
             uid,
+            has_baseline: false,
             p1: ["0".into(), "0".into(), "0".into()],
             p2: ["10".into(), "0".into(), "0".into()],
             target: ["0".into(), "0".into(), "0".into()],
@@ -121,7 +128,13 @@ impl State {
 pub(crate) fn open(app: &mut CadApp) -> Result<Value, String> {
     let s = app.session.state().map_err(|error| error.to_string())?;
     let mut state = app.survey_calc.take().filter(|st| st.uid == s.uid).unwrap_or_else(|| State::new(s.uid));
-    recalc_from_xyz(app, &mut state);
+    if !state.has_baseline {
+        state.picking = Some(PickTarget::LineP1);
+        state.status = Some(t("Click baseline first point (P1) on the canvas...").to_string());
+        app.start("id");
+    } else {
+        recalc_from_xyz(app, &mut state);
+    }
     app.survey_calc = Some(state);
     app.ui.dialog = Some("survey_calc".into());
     Ok(Value::Null)
@@ -144,20 +157,51 @@ pub(crate) fn dialog(app: &mut CadApp, ctx: &egui::Context, open: &mut bool) {
     if let Some(pick_target) = state.picking
         && app.session.current_prompt().is_none()
     {
-        state.picking = None;
-        let lp = app.session.last_point;
-        let pt = app
-            .run("id", json!({ "at": [lp.x, lp.y] }))
-            .ok()
-            .and_then(|v| Some([v["x"].as_f64()?, v["y"].as_f64()?, v["z"].as_f64()?]))
-            .unwrap_or([lp.x, lp.y, 0.0]);
-        let formatted = [fmt4(pt[0]), fmt4(pt[1]), fmt4(pt[2])];
-        match pick_target {
-            PickTarget::P1 => state.p1 = formatted,
-            PickTarget::P2 => state.p2 = formatted,
-            PickTarget::Target => state.target = formatted,
+        let cancelled = app.cmd.history.last().is_some_and(|l| l.contains("Cancel"));
+        if cancelled {
+            state.picking = None;
+            state.status = Some(t("Point selection cancelled.").to_string());
+        } else {
+            let lp = app.session.last_point;
+            let pt = app
+                .run("id", json!({ "at": [lp.x, lp.y] }))
+                .ok()
+                .and_then(|v| Some([v["x"].as_f64()?, v["y"].as_f64()?, v["z"].as_f64()?]))
+                .unwrap_or([lp.x, lp.y, 0.0]);
+            let formatted = [fmt4(pt[0]), fmt4(pt[1]), fmt4(pt[2])];
+            match pick_target {
+                PickTarget::LineP1 => {
+                    state.p1 = formatted;
+                    state.picking = Some(PickTarget::LineP2);
+                    state.status = Some(t("Click baseline second point (P2) on the canvas...").to_string());
+                    app.start("id");
+                }
+                PickTarget::LineP2 => {
+                    state.p2 = formatted;
+                    state.has_baseline = true;
+                    state.picking = None;
+                    state.status = Some(t("Baseline set. Pick a target point or enter A, B, dZ.").to_string());
+                    recalc_from_xyz(app, &mut state);
+                }
+                PickTarget::P1 => {
+                    state.p1 = formatted;
+                    state.has_baseline = true;
+                    state.picking = None;
+                    recalc_from_xyz(app, &mut state);
+                }
+                PickTarget::P2 => {
+                    state.p2 = formatted;
+                    state.has_baseline = true;
+                    state.picking = None;
+                    recalc_from_xyz(app, &mut state);
+                }
+                PickTarget::Target => {
+                    state.target = formatted;
+                    state.picking = None;
+                    recalc_from_xyz(app, &mut state);
+                }
+            }
         }
-        recalc_from_xyz(app, &mut state);
     }
 
     let mut close = false;
@@ -169,9 +213,22 @@ pub(crate) fn dialog(app: &mut CadApp, ctx: &egui::Context, open: &mut bool) {
 
     let id = egui::Id::unique("cc_survey_calc");
     egui::Window::new(t("Baseline Calculation")).id(id).resizable(false).open(open).show(ctx, |ui| {
-        ui.heading(t("Reference Baseline (P1 -> P2)"));
-        pick_req = point_row(ui, "P1", &mut state.p1, PickTarget::P1, state.picking).or(pick_req);
-        pick_req = point_row(ui, "P2", &mut state.p2, PickTarget::P2, state.picking).or(pick_req);
+        ui.horizontal(|ui| {
+            ui.heading(t("Reference Baseline (P1 -> P2)"));
+            let b_line = ui.button(t("Pick P1 -> P2"));
+            crate::control::record_widget(ui, &b_line, "Pick P1 -> P2", "button", None);
+            if b_line.clicked() {
+                pick_req = Some(PickTarget::LineP1);
+            }
+        });
+
+        let (p1_req, p1_changed) = point_row(ui, "P1", &mut state.p1, PickTarget::P1, state.picking);
+        let (p2_req, p2_changed) = point_row(ui, "P2", &mut state.p2, PickTarget::P2, state.picking);
+        pick_req = pick_req.or(p1_req).or(p2_req);
+        if p1_changed || p2_changed {
+            state.has_baseline = true;
+            calc_xyz = true;
+        }
 
         if let (Some(len), Some(ang), Some(slope)) = (state.baseline_len, state.baseline_ang, state.baseline_slope) {
             ui.label(format!("{} {len:.4}   {} {ang:.4}°   {} {slope:.2}%", t("Length:"), t("Angle:"), t("Slope:")));
@@ -179,7 +236,11 @@ pub(crate) fn dialog(app: &mut CadApp, ctx: &egui::Context, open: &mut bool) {
 
         ui.separator();
         ui.heading(t("Target / Calculated Point"));
-        pick_req = point_row(ui, "Point", &mut state.target, PickTarget::Target, state.picking).or(pick_req);
+        let (t_req, t_changed) = point_row(ui, "Point", &mut state.target, PickTarget::Target, state.picking);
+        pick_req = pick_req.or(t_req);
+        if t_changed {
+            calc_xyz = true;
+        }
 
         ui.horizontal(|ui| {
             ui.checkbox(&mut state.lock_z, t("Lock Z"));
@@ -218,12 +279,10 @@ pub(crate) fn dialog(app: &mut CadApp, ctx: &egui::Context, open: &mut bool) {
             }
             ui.end_row();
 
-            if (a_edit.lost_focus() || b_edit.lost_focus() || dz_edit.lost_focus())
-                && ui.input(|i| i.key_pressed(egui::Key::Enter))
-            {
+            if a_edit.changed() || b_edit.changed() || dz_edit.changed() {
                 calc_ab_dz = true;
             }
-            if tol_edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+            if tol_edit.changed() {
                 calc_xyz = true;
             }
         });
@@ -243,7 +302,7 @@ pub(crate) fn dialog(app: &mut CadApp, ctx: &egui::Context, open: &mut bool) {
             ui.add_enabled(false, egui::TextEdit::singleline(&mut state.slope_pct).desired_width(90.0));
             ui.end_row();
 
-            if (d2_edit.lost_focus() || ang_edit.lost_focus()) && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+            if d2_edit.changed() || ang_edit.changed() {
                 calc_polar = true;
             }
         });
@@ -256,24 +315,6 @@ pub(crate) fn dialog(app: &mut CadApp, ctx: &egui::Context, open: &mut bool) {
 
         ui.separator();
         ui.horizontal_wrapped(|ui| {
-            let b_xyz = ui.button(t("From X,Y,Z"));
-            crate::control::record_widget(ui, &b_xyz, "From X,Y,Z", "button", None);
-            if b_xyz.clicked() {
-                calc_xyz = true;
-            }
-
-            let b_rect = ui.button(t("From A, B, dZ"));
-            crate::control::record_widget(ui, &b_rect, "From A, B, dZ", "button", None);
-            if b_rect.clicked() {
-                calc_ab_dz = true;
-            }
-
-            let b_polar = ui.button(t("From Angle, Dist"));
-            crate::control::record_widget(ui, &b_polar, "From Angle, Dist", "button", None);
-            if b_polar.clicked() {
-                calc_polar = true;
-            }
-
             let b_save = ui.button(t("Save Point"));
             crate::control::record_widget(ui, &b_save, "Save Point", "button", None);
             if b_save.clicked() {
@@ -289,7 +330,11 @@ pub(crate) fn dialog(app: &mut CadApp, ctx: &egui::Context, open: &mut bool) {
     if let Some(target) = pick_req {
         state.picking = Some(target);
         state.error = None;
-        state.status = Some(t("Pick a point on the canvas...").to_string());
+        state.status = Some(match target {
+            PickTarget::LineP1 | PickTarget::P1 => t("Click P1 on the canvas...").to_string(),
+            PickTarget::LineP2 | PickTarget::P2 => t("Click P2 on the canvas...").to_string(),
+            PickTarget::Target => t("Click target point on the canvas...").to_string(),
+        });
         app.start("id");
     } else if calc_xyz {
         recalc_from_xyz(app, &mut state);
@@ -308,30 +353,105 @@ pub(crate) fn dialog(app: &mut CadApp, ctx: &egui::Context, open: &mut bool) {
     }
 }
 
+/// Draw the baseline (`P1 -> P2`) and calculated/target point offset preview on the canvas.
+pub(crate) fn paint_preview(app: &CadApp, painter: &egui::Painter, mut to_screen: impl FnMut(Vec3) -> Option<Pos2>) {
+    if app.ui.dialog.as_deref() != Some("survey_calc") {
+        return;
+    }
+    let Some(state) = &app.survey_calc else {
+        return;
+    };
+    let Ok(p1_arr) = parse3(&state.p1) else {
+        return;
+    };
+    let Ok(p2_arr) = parse3(&state.p2) else {
+        return;
+    };
+    let p1 = Vec3::new(p1_arr[0], p1_arr[1], p1_arr[2]);
+    let p2 = Vec3::new(p2_arr[0], p2_arr[1], p2_arr[2]);
+    let tks = Tokens::get();
+    let base_color = tks.accent;
+    let target_color = tks.warn;
+
+    if let (Some(s1), Some(s2)) = (to_screen(p1), to_screen(p2)) {
+        painter.line_segment([s1, s2], Stroke::new(2.2, base_color));
+        painter.circle_filled(s1, 4.0, base_color);
+        painter.circle_filled(s2, 4.0, base_color);
+    }
+
+    let Ok(t_arr) = parse3(&state.target) else {
+        return;
+    };
+    let target = Vec3::new(t_arr[0], t_arr[1], t_arr[2]);
+    let base = Baseline::from_world(p1, p2);
+    let tol = parse1(&state.a_tolerance).unwrap_or(0.0);
+    let Some(res) = base.measure(cadcraft_geom::survey::SurveyPoint::from_world(target), tol) else {
+        return;
+    };
+    let Some(proj_sp) = base.point_at_station(res.a) else {
+        return;
+    };
+    let proj = proj_sp.to_world();
+    if let (Some(s_proj), Some(s_target)) = (to_screen(proj), to_screen(target)) {
+        let len = base.length_2d();
+        if res.a < 0.0
+            && let Some(s1) = to_screen(p1)
+        {
+            paint_dashed(painter, s1, s_proj, Stroke::new(1.5, base_color));
+        } else if res.a > len
+            && let Some(s2) = to_screen(p2)
+        {
+            paint_dashed(painter, s2, s_proj, Stroke::new(1.5, base_color));
+        }
+        painter.line_segment([s_proj, s_target], Stroke::new(2.2, target_color));
+        painter.circle_stroke(s_target, 6.0, Stroke::new(2.0, target_color));
+        painter.circle_filled(s_target, 3.0, target_color);
+    }
+}
+
+fn paint_dashed(painter: &egui::Painter, a: Pos2, b: Pos2, stroke: Stroke) {
+    let d = b - a;
+    let len = d.length();
+    if len <= 1.0 {
+        return;
+    }
+    let dir = d / len;
+    let mut t = 0.0;
+    while t < len {
+        let end = (t + 6.0).min(len);
+        painter.line_segment([a + dir * t, a + dir * end], stroke);
+        t += 12.0;
+    }
+}
+
 fn point_row(
     ui: &mut egui::Ui,
     label: &str,
     coords: &mut [String; 3],
     target: PickTarget,
     picking: Option<PickTarget>,
-) -> Option<PickTarget> {
+) -> (Option<PickTarget>, bool) {
     let mut pick = None;
+    let mut changed = false;
     ui.horizontal(|ui| {
         ui.label(format!("{}:", t(label)));
         ui.label("X");
-        ui.add(egui::TextEdit::singleline(&mut coords[0]).desired_width(72.0));
+        changed |= ui.add(egui::TextEdit::singleline(&mut coords[0]).desired_width(72.0)).changed();
         ui.label("Y");
-        ui.add(egui::TextEdit::singleline(&mut coords[1]).desired_width(72.0));
+        changed |= ui.add(egui::TextEdit::singleline(&mut coords[1]).desired_width(72.0)).changed();
         ui.label("Z");
-        ui.add(egui::TextEdit::singleline(&mut coords[2]).desired_width(64.0));
-        let btn_label = if picking == Some(target) { t("Picking...") } else { t("Pick") };
+        changed |= ui.add(egui::TextEdit::singleline(&mut coords[2]).desired_width(64.0)).changed();
+        let active = picking == Some(target)
+            || (target == PickTarget::P1 && picking == Some(PickTarget::LineP1))
+            || (target == PickTarget::P2 && picking == Some(PickTarget::LineP2));
+        let btn_label = if active { t("Picking...") } else { t("Pick") };
         let btn = ui.button(btn_label);
         crate::control::record_widget(ui, &btn, &format!("Pick {label}"), "button", None);
         if btn.clicked() {
             pick = Some(target);
         }
     });
-    pick
+    (pick, changed)
 }
 
 fn parse3(coords: &[String; 3]) -> Result<[f64; 3], String> {
@@ -347,34 +467,44 @@ fn fmt4(v: f64) -> String {
     format!("{v:.4}")
 }
 
-fn apply_reply(state: &mut State, reply: &Value, update_target_xyz: bool) {
-    if update_target_xyz
+enum ReplyMode {
+    Xyz,
+    Rect,
+    Polar,
+}
+
+fn apply_reply(state: &mut State, reply: &Value, mode: ReplyMode) {
+    if !matches!(mode, ReplyMode::Xyz)
         && let Some(arr) = reply["world"].as_array()
         && arr.len() == 3
         && let (Some(x), Some(y), Some(z)) = (arr[0].as_f64(), arr[1].as_f64(), arr[2].as_f64())
     {
         state.target = [fmt4(x), fmt4(y), fmt4(z)];
     }
-    if let Some(v) = reply["a"].as_f64() {
-        state.a = fmt4(v);
-    }
-    if let Some(v) = reply["b"].as_f64() {
-        state.b = fmt4(v);
-    }
-    if let Some(v) = reply["dzP1"].as_f64() {
-        state.dz_p1 = fmt4(v);
+    if !matches!(mode, ReplyMode::Rect) {
+        if let Some(v) = reply["a"].as_f64() {
+            state.a = fmt4(v);
+        }
+        if let Some(v) = reply["b"].as_f64() {
+            state.b = fmt4(v);
+        }
+        if let Some(v) = reply["dzP1"].as_f64() {
+            state.dz_p1 = fmt4(v);
+        }
     }
     if let Some(v) = reply["dzLine"].as_f64() {
         state.dz_line = fmt4(v);
     }
-    if let Some(v) = reply["dist2d"].as_f64() {
-        state.dist_2d = fmt4(v);
+    if !matches!(mode, ReplyMode::Polar) {
+        if let Some(v) = reply["dist2d"].as_f64() {
+            state.dist_2d = fmt4(v);
+        }
+        if let Some(v) = reply["azimuthDeg"].as_f64() {
+            state.angle_deg = fmt4(v);
+        }
     }
     if let Some(v) = reply["dist3d"].as_f64() {
         state.dist_3d = fmt4(v);
-    }
-    if let Some(v) = reply["azimuthDeg"].as_f64() {
-        state.angle_deg = fmt4(v);
     }
     if let Some(v) = reply["slopePct"].as_f64() {
         state.slope_pct = format!("{v:.2}");
@@ -402,30 +532,25 @@ fn recalc_from_xyz(app: &mut CadApp, state: &mut State) {
     };
     let tol = parse1(&state.a_tolerance).unwrap_or(0.0);
     match app.run("survey.calc", json!({ "p1": p1, "p2": p2, "at": at, "aTolerance": tol })) {
-        Ok(reply) => apply_reply(state, &reply, false),
+        Ok(reply) => apply_reply(state, &reply, ReplyMode::Xyz),
         Err(err) => state.error = Some(err),
     }
 }
 
 fn recalc_from_ab_dz(app: &mut CadApp, state: &mut State) {
     let Ok(p1) = parse3(&state.p1) else {
-        state.error = Some(t("Invalid P1 coordinates").to_string());
         return;
     };
     let Ok(p2) = parse3(&state.p2) else {
-        state.error = Some(t("Invalid P2 coordinates").to_string());
         return;
     };
     let Ok(a) = parse1(&state.a) else {
-        state.error = Some(t("Invalid A value").to_string());
         return;
     };
     let Ok(b) = parse1(&state.b) else {
-        state.error = Some(t("Invalid B value").to_string());
         return;
     };
     let Ok(dz) = parse1(&state.dz_p1) else {
-        state.error = Some(t("Invalid dZ value").to_string());
         return;
     };
     let z = if state.lock_z { parse3(&state.target).map(|t| t[2]).unwrap_or(p1[2] + dz) } else { p1[2] + dz };
@@ -448,38 +573,31 @@ fn recalc_from_ab_dz(app: &mut CadApp, state: &mut State) {
         });
     }
     match app.run("survey.calc", params) {
-        Ok(reply) => {
-            apply_reply(state, &reply, true);
-            state.status = Some(t("Calculated point from A, B, dZ.").to_string());
-        }
+        Ok(reply) => apply_reply(state, &reply, ReplyMode::Rect),
         Err(err) => state.error = Some(err),
     }
 }
 
 fn recalc_from_polar(app: &mut CadApp, state: &mut State) {
     let Ok(p1) = parse3(&state.p1) else {
-        state.error = Some(t("Invalid P1 coordinates").to_string());
         return;
     };
     let Ok(p2) = parse3(&state.p2) else {
-        state.error = Some(t("Invalid P2 coordinates").to_string());
         return;
     };
     let Ok(dist) = parse1(&state.dist_2d) else {
-        state.error = Some(t("Invalid Dist 2D value").to_string());
         return;
     };
     let Ok(ang) = parse1(&state.angle_deg) else {
-        state.error = Some(t("Invalid Angle value").to_string());
         return;
     };
+    if dist < 0.0 {
+        return;
+    }
     let z = parse3(&state.target).map(|t| t[2]).unwrap_or(p1[2]);
     let tol = parse1(&state.a_tolerance).unwrap_or(0.0);
     match app.run("survey.calc", json!({ "p1": p1, "p2": p2, "azimuth": ang, "distance": dist, "z": z, "aTolerance": tol })) {
-        Ok(reply) => {
-            apply_reply(state, &reply, true);
-            state.status = Some(t("Calculated point from Angle and Distance.").to_string());
-        }
+        Ok(reply) => apply_reply(state, &reply, ReplyMode::Polar),
         Err(err) => state.error = Some(err),
     }
 }
@@ -500,7 +618,7 @@ fn save_calculated_point(app: &mut CadApp, state: &mut State) {
     let tol = parse1(&state.a_tolerance).unwrap_or(0.0);
     match app.run("survey.calc", json!({ "p1": p1, "p2": p2, "at": at, "aTolerance": tol, "savePoint": true })) {
         Ok(reply) => {
-            apply_reply(state, &reply, false);
+            apply_reply(state, &reply, ReplyMode::Xyz);
             state.status = Some(t("Saved point to drawing.").to_string());
         }
         Err(err) => state.error = Some(err),
