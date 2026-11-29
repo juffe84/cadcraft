@@ -319,7 +319,7 @@ impl SourceControls {
         let active = self.draft.as_ref().map(|draft| draft.point());
         let label = |p: &Point| format!("Z {:.4} · {} / {}", p.position.z, p.handle, p.vertex + 1);
         let combo =
-            craft_ui::ComboBox::from_id_salt("coincident-source-points").selected_text(active.map_or_else(String::new, label)).show_ui(ui, |ui| {
+            egui::ComboBox::from_id_salt("coincident-source-points").selected_text(active.map_or_else(String::new, label)).show_ui(ui, |ui| {
                 let mut selected = None;
                 for (handle, vertex) in &self.coincident {
                     if let Some(point) = self.snapshot.points.iter().find(|p| &p.handle == handle && p.vertex == *vertex)
@@ -379,7 +379,7 @@ impl SourceControls {
         if draft.choices.len() > 1 {
             let previous = draft.selected;
             let caption = ui.label(t("Source Point"));
-            let selector = craft_ui::ComboBox::from_id_salt("source-point")
+            let selector = egui::ComboBox::from_id_salt("source-point")
                 .selected_text(point_label(draft.selected, draft.point()))
                 .show_ui(ui, |ui| {
                     for (i, p) in draft.choices.iter().enumerate() {

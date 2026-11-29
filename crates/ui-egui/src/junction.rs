@@ -140,7 +140,7 @@ pub(crate) fn open(app: &mut CadApp) -> Result<Value, String> {
 
 fn surface_box(ui: &mut egui::Ui, label: &'static str, choices: &[String], value: &mut String, optional: bool) {
     let caption = ui.label(t(label));
-    let button = craft_ui::ComboBox::from_id_salt(label)
+    let button = egui::ComboBox::from_id_salt(label)
         .selected_text(if value.is_empty() { t(if optional { "None" } else { "Choose a surface" }) } else { value.as_str() })
         .width(180.0)
         .show_ui(ui, |ui| {
@@ -292,7 +292,7 @@ pub(crate) fn dialog(app: &mut CadApp, ctx: &egui::Context, open: &mut bool) {
         if !state.saved.is_empty() {
             ui.horizontal_wrapped(|ui| {
                 let label = ui.label(t("Saved Junction"));
-                let combo = craft_ui::ComboBox::from_id_salt("junction-saved")
+                let combo = egui::ComboBox::from_id_salt("junction-saved")
                     .selected_text(&state.design.name)
                     .show_ui(ui, |ui| {
                         for name in &state.saved {

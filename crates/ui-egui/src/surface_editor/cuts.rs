@@ -37,7 +37,7 @@ impl State {
         let cut_label = |i: usize| crate::tf!("Removal Line {number}", number = i + 1);
         let all = t("All Removal Lines");
         let caption_text = self.selected.as_ref().and_then(|s| cuts.iter().position(|c| c == s)).map_or_else(|| all.to_owned(), cut_label);
-        let picker = craft_ui::ComboBox::from_id_salt("terrain-cuts")
+        let picker = egui::ComboBox::from_id_salt("terrain-cuts")
             .selected_text(caption_text)
             .show_ui(ui, |ui| {
                 ui.selectable_value(&mut self.selected, None, all);

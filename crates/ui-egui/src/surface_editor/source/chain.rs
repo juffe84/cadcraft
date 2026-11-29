@@ -103,7 +103,7 @@ impl CopyForm {
 
     fn inputs(&mut self, ui: &mut egui::Ui, app: &CadApp, group: &str, closed: bool) {
         let caption = ui.label(t("Copy Method"));
-        let select = craft_ui::ComboBox::from_id_salt("chain-copy-method")
+        let select = egui::ComboBox::from_id_salt("chain-copy-method")
             .selected_text(t(self.destination.label()))
             .show_ui(ui, |ui| {
                 for option in Destination::OPTIONS {
@@ -153,7 +153,7 @@ impl CopyForm {
             self.surface = names.first().map_or_else(String::new, |name| (*name).clone());
         }
         let caption = ui.label(t("Target Surface"));
-        let selector = craft_ui::ComboBox::from_id_salt("chain-copy-terrain")
+        let selector = egui::ComboBox::from_id_salt("chain-copy-terrain")
             .selected_text(&self.surface)
             .show_ui(ui, |ui| {
                 for name in names {

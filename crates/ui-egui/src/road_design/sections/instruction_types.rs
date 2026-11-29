@@ -54,7 +54,7 @@ impl Kind {
         ui.horizontal_wrapped(|ui| {
             let label = t("Instruction Type");
             let caption = ui.label(label);
-            let response = craft_ui::ComboBox::from_id_salt("section-instruction-type")
+            let response = egui::ComboBox::from_id_salt("section-instruction-type")
                 .selected_text(value.label())
                 .show_ui(ui, |ui| {
                     for kind in [
@@ -188,7 +188,7 @@ pub(super) fn show(ui: &mut egui::Ui, draft: &mut Draft, earlier: &[&str], refer
         Some(Form::Catch { target, side, cut, fill, ditch, .. }) => {
             let label = t("Catch Layer");
             let name = ui.label(label);
-            let combo = craft_ui::ComboBox::from_id_salt("section-catch-layer")
+            let combo = egui::ComboBox::from_id_salt("section-catch-layer")
                 .selected_text(target.as_deref().map_or(t("Choose a layer"), layer_name))
                 .show_ui(ui, |ui| {
                     for &layer in earlier {
@@ -229,7 +229,7 @@ fn side_choice(ui: &mut egui::Ui, direction: &mut ExtensionSide) {
     let label = t("Side");
     let caption = ui.label(label);
     let name = |side| if side == ExtensionSide::Left { t("Left") } else { t("Right") };
-    let combo = craft_ui::ComboBox::from_id_salt("construction-side")
+    let combo = egui::ComboBox::from_id_salt("construction-side")
         .selected_text(name(*direction))
         .show_ui(ui, |ui| {
             for side in [ExtensionSide::Left, ExtensionSide::Right] {

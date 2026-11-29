@@ -591,7 +591,7 @@ impl Editor {
             .horizontal_wrapped(|ui| {
                 let caption = ui.label(t("Layer"));
                 let previous = self.layer;
-                let combo = craft_ui::ComboBox::from_id_salt("road-layer")
+                let combo = egui::ComboBox::from_id_salt("road-layer")
                     .selected_text(layer_name(self.selected_layer(design)))
                     .show_ui(ui, |ui| {
                         for (index, name) in std::iter::once("Top").chain(design.layers.iter().map(|layer| layer.name.as_str())).enumerate() {
@@ -1521,7 +1521,7 @@ fn side_label(side: ExtensionSide) -> &'static str {
 
 fn extension_layer_fields(ui: &mut egui::Ui, extension: &mut ExtensionDraft, earlier: &[&str]) {
     let caption = ui.label(t("Target Layer"));
-    let layer = craft_ui::ComboBox::from_id_salt("extension-target-layer")
+    let layer = egui::ComboBox::from_id_salt("extension-target-layer")
         .selected_text(extension.target_layer.as_deref().map_or(t("Choose a layer"), layer_name))
         .show_ui(ui, |ui| {
             for &name in earlier {
@@ -1532,7 +1532,7 @@ fn extension_layer_fields(ui: &mut egui::Ui, extension: &mut ExtensionDraft, ear
         .labelled_by(caption.id);
     record_widget(ui, &layer, t("Target Layer"), "combobox", None);
     let caption = ui.label(t("Extension Side"));
-    let side = craft_ui::ComboBox::from_id_salt("extension-side")
+    let side = egui::ComboBox::from_id_salt("extension-side")
         .selected_text(extension.target_side.map_or(t("Choose a side"), side_label))
         .show_ui(ui, |ui| {
             for side in [ExtensionSide::Left, ExtensionSide::Right] {
@@ -1581,7 +1581,7 @@ fn offset_fields(ui: &mut egui::Ui, draft: &mut Draft, earlier: &[&str], selecti
         if !lines.is_empty() {
             let label = t("Width Reference");
             let caption = ui.label(label);
-            let response = craft_ui::ComboBox::from_id_salt("width-reference")
+            let response = egui::ComboBox::from_id_salt("width-reference")
                 .selected_text(draft.edge_reference.map_or_else(|| t("Choose a Reference").into(), references::reference_label))
                 .show_ui(ui, |ui| {
                     for line in lines {
@@ -1637,7 +1637,7 @@ fn layer_field(ui: &mut egui::Ui, name: &'static str, layer: &mut Option<String>
     }
     let label = t(name);
     let caption = ui.label(label);
-    let response = craft_ui::ComboBox::from_id_salt(name)
+    let response = egui::ComboBox::from_id_salt(name)
         .selected_text(layer.as_deref().map_or(t("This Layer"), layer_name))
         .show_ui(ui, |ui| {
             ui.selectable_value(layer, None, t("This Layer"));
@@ -1879,7 +1879,7 @@ fn pick_crossfall(
     ui.horizontal_wrapped(|ui| {
         let label = t("Crossfall Line");
         let caption = ui.label(label);
-        let picker = craft_ui::ComboBox::from_id_salt("crossfall-line")
+        let picker = egui::ComboBox::from_id_salt("crossfall-line")
             .selected_text(selected.map_or_else(|| t("Choose a line").into(), |n| crate::tf!("Line {n}", n = n)))
             .show_ui(ui, |ui| {
                 for &line in targets.keys() {

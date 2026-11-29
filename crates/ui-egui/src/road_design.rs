@@ -252,7 +252,7 @@ fn combination_controls(ui: &mut egui::Ui, design: &mut Design) {
         ui.horizontal_wrapped(|ui| {
             for (label, value) in [("Base Surface", &mut combination.base), ("Inset Surface", &mut combination.inset)] {
                 let caption = ui.label(t(label));
-                let response = craft_ui::ComboBox::from_id_salt(label)
+                let response = egui::ComboBox::from_id_salt(label)
                     .selected_text(value.as_str())
                     .show_ui(ui, |ui| {
                         for name in std::iter::once("Top").chain(design.layers.iter().map(|layer| layer.name.as_str())) {
@@ -323,7 +323,7 @@ pub(crate) fn dialog(app: &mut CadApp, ctx: &egui::Context, open: &mut bool) {
             if show_road_picker {
                 ui.horizontal_wrapped(|ui| {
                     let caption = ui.label(t("Road"));
-                    let response = craft_ui::ComboBox::from_id_salt("saved-road")
+                    let response = egui::ComboBox::from_id_salt("saved-road")
                         .selected_text(&design.name)
                         .show_ui(ui, |ui| {
                             for name in &roads {
@@ -347,7 +347,7 @@ pub(crate) fn dialog(app: &mut CadApp, ctx: &egui::Context, open: &mut bool) {
                 if !state.axes.is_empty() {
                     let caption = ui.label(t("Centerline"));
                     let active = state.axes.iter().find(|axis| axis.handle == design.axis);
-                    let combo = craft_ui::ComboBox::from_id_salt("road-axis")
+                    let combo = egui::ComboBox::from_id_salt("road-axis")
                         .selected_text(active.map_or(if design.axis.is_empty() { t("Choose a centerline") } else { &design.axis }, |axis| &axis.name))
                         .show_ui(ui, |ui| {
                             let mut picked = None;

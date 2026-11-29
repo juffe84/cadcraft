@@ -661,7 +661,9 @@ pub(super) fn orbit(app: &mut CadApp, ui: &mut egui::Ui) {
             ui.label(crate::i18n::t("Some imported objects do not have geometry CADCraft can display."));
         }
     }
-    let (rect, response) = ui.allocate_exact_size(ui.available_size(), Sense::click_and_drag());
+    let (rect, _) = ui.allocate_exact_size(ui.available_size(), Sense::hover());
+    let response = ui.interact(rect, crate::framework::drawing_id(), Sense::click_and_drag());
+    super::focus_on_press(&response);
     app.canvas.rect = Some(rect);
     app.canvas.xf = None;
     app.canvas.cursor = None;

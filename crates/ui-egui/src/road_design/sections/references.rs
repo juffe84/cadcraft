@@ -122,7 +122,7 @@ impl Settings {
         ui.horizontal_wrapped(|ui| {
             let label = t("Junction Guide Group");
             let caption = ui.label(label);
-            let combo = craft_ui::ComboBox::from_id_salt("road-junction-guides")
+            let combo = egui::ComboBox::from_id_salt("road-junction-guides")
                 .selected_text(self.junction.as_deref().unwrap_or_default())
                 .show_ui(ui, |ui| {
                     for group in &groups {
@@ -153,7 +153,7 @@ impl Settings {
                 }
                 let label = t("Line Height Represents");
                 let caption = ui.label(label);
-                let level = craft_ui::ComboBox::from_id_salt("pipe-level")
+                let level = egui::ComboBox::from_id_salt("pipe-level")
                     .selected_text(level_label(form.level))
                     .show_ui(ui, |ui| {
                         for value in [PipeLevel::Invert, PipeLevel::Crown] {
@@ -256,7 +256,7 @@ pub(super) fn source(ui: &mut egui::Ui, source: &mut String, part: &mut Referenc
     let mut selected = eligible().find(|line| Some(line.number) == number);
     let label = t("Reference Line");
     let caption = ui.label(label);
-    let response = craft_ui::ComboBox::from_id_salt("source-reference-line")
+    let response = egui::ComboBox::from_id_salt("source-reference-line")
         .selected_text(selected.map_or_else(|| t("Choose a Reference").into(), |line| reference_label(line.number)))
         .show_ui(ui, |ui| {
             for line in eligible() {
@@ -275,7 +275,7 @@ pub(super) fn source(ui: &mut egui::Ui, source: &mut String, part: &mut Referenc
     if selected.is_some_and(|line| line.pipe.is_some()) {
         let label = t("Reference Point");
         let caption = ui.label(label);
-        let response = craft_ui::ComboBox::from_id_salt("source-reference-point")
+        let response = egui::ComboBox::from_id_salt("source-reference-point")
             .selected_text(part_label(*part))
             .show_ui(ui, |ui| {
                 for value in std::iter::once(ReferencePoint::Line).chain(ReferencePoint::PIPE_POINTS) {

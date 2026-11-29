@@ -172,7 +172,7 @@ impl Segment {
         let mut chosen = None;
         ui.horizontal_wrapped(|ui| {
             let label = ui.label(caption);
-            let response = craft_ui::ComboBox::from_id_salt("road-section-segment")
+            let response = egui::ComboBox::from_id_salt("road-section-segment")
                 .selected_text(t("Select a segment"))
                 .show_ui(ui, |ui| {
                     for segment in segments.iter().copied().filter(|segment| pick.accepts(*segment)) {

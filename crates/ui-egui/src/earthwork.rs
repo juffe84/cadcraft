@@ -115,7 +115,7 @@ fn surface_box(ui: &mut egui::Ui, label: &'static str, choices: &[String], selec
     ui.horizontal(|ui| {
         let caption = ui.label(t(label));
         let shown = if selected.is_empty() { t("(select)") } else { selected.as_str() };
-        let response = craft_ui::ComboBox::from_id_salt(label)
+        let response = egui::ComboBox::from_id_salt(label)
             .selected_text(shown)
             .width(200.0)
             .show_ui(ui, |ui| {

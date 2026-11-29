@@ -204,7 +204,7 @@ pub(crate) fn dialog(app: &mut CadApp, ctx: &egui::Context, open: &mut bool) {
             let caption = ui.label(t("Terrain surface"));
             let selector = ui
                 .add_enabled_ui(!active_tool, |ui| {
-                    craft_ui::ComboBox::from_id_salt("surface").selected_text(&state.selected).width(235.0).show_ui(ui, |ui| {
+                    egui::ComboBox::from_id_salt("surface").selected_text(&state.selected).width(235.0).show_ui(ui, |ui| {
                         for name in &state.surfaces {
                             if ui.selectable_value(&mut state.selected, name.clone(), name).changed() {
                                 state.road_error = None;
