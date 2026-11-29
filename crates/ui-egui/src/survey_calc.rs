@@ -70,6 +70,7 @@ impl LockParam {
 pub(crate) struct State {
     uid: u64,
     has_baseline: bool,
+    has_target: bool,
     p1: [String; 3],
     p2: [String; 3],
     target: [String; 3],
@@ -99,9 +100,10 @@ impl State {
         Self {
             uid,
             has_baseline: false,
-            p1: ["0".into(), "0".into(), "0".into()],
-            p2: ["10".into(), "0".into(), "0".into()],
-            target: ["0".into(), "0".into(), "0".into()],
+            has_target: false,
+            p1: [String::new(), String::new(), String::new()],
+            p2: [String::new(), String::new(), String::new()],
+            target: [String::new(), String::new(), String::new()],
             a: "0.0000".into(),
             b: "0.0000".into(),
             dz_p1: "0.0000".into(),
@@ -179,25 +181,40 @@ pub(crate) fn dialog(app: &mut CadApp, ctx: &egui::Context, open: &mut bool) {
                 PickTarget::LineP2 => {
                     state.p2 = formatted;
                     state.has_baseline = true;
-                    state.picking = None;
-                    state.status = Some(t("Baseline set. Pick a target point or enter A, B, dZ.").to_string());
-                    recalc_from_xyz(app, &mut state);
+                    state.picking = Some(PickTarget::Target);
+                    state.status = Some(t("Click target point on the canvas (or Esc to enter A, B, dZ)...").to_string());
+                    if let (Ok(p1), Ok(p2)) = (parse3(&state.p1), parse3(&state.p2)) {
+                        let base = Baseline::from_world(Vec3::new(p1[0], p1[1], p1[2]), Vec3::new(p2[0], p2[1], p2[2]));
+                        state.baseline_len = Some(base.length_2d());
+                        state.baseline_ang = base.azimuth_deg();
+                        state.baseline_slope = base.slope_pct();
+                    }
+                    if state.has_target {
+                        recalc_from_xyz(app, &mut state);
+                    }
+                    app.start("id");
                 }
                 PickTarget::P1 => {
                     state.p1 = formatted;
-                    state.has_baseline = true;
+                    state.has_baseline = parse3(&state.p2).is_ok();
                     state.picking = None;
-                    recalc_from_xyz(app, &mut state);
+                    if state.has_baseline && state.has_target {
+                        recalc_from_xyz(app, &mut state);
+                    }
                 }
                 PickTarget::P2 => {
                     state.p2 = formatted;
-                    state.has_baseline = true;
+                    state.has_baseline = parse3(&state.p1).is_ok();
                     state.picking = None;
-                    recalc_from_xyz(app, &mut state);
+                    if state.has_baseline && state.has_target {
+                        recalc_from_xyz(app, &mut state);
+                    }
                 }
                 PickTarget::Target => {
                     state.target = formatted;
+                    state.has_target = true;
                     state.picking = None;
+                    state.status = None;
                     recalc_from_xyz(app, &mut state);
                 }
             }
@@ -239,6 +256,7 @@ pub(crate) fn dialog(app: &mut CadApp, ctx: &egui::Context, open: &mut bool) {
         let (t_req, t_changed) = point_row(ui, "Point", &mut state.target, PickTarget::Target, state.picking);
         pick_req = pick_req.or(t_req);
         if t_changed {
+            state.has_target = parse3(&state.target).is_ok();
             calc_xyz = true;
         }
 
@@ -379,6 +397,9 @@ pub(crate) fn paint_preview(app: &CadApp, painter: &egui::Painter, mut to_screen
         painter.circle_filled(s2, 4.0, base_color);
     }
 
+    if !state.has_target {
+        return;
+    }
     let Ok(t_arr) = parse3(&state.target) else {
         return;
     };
@@ -480,6 +501,7 @@ fn apply_reply(state: &mut State, reply: &Value, mode: ReplyMode) {
         && let (Some(x), Some(y), Some(z)) = (arr[0].as_f64(), arr[1].as_f64(), arr[2].as_f64())
     {
         state.target = [fmt4(x), fmt4(y), fmt4(z)];
+        state.has_target = true;
     }
     if !matches!(mode, ReplyMode::Rect) {
         if let Some(v) = reply["a"].as_f64() {
@@ -519,13 +541,21 @@ fn apply_reply(state: &mut State, reply: &Value, mode: ReplyMode) {
 
 fn recalc_from_xyz(app: &mut CadApp, state: &mut State) {
     let Ok(p1) = parse3(&state.p1) else {
-        state.error = Some(t("Invalid P1 coordinates").to_string());
+        state.error = None;
         return;
     };
     let Ok(p2) = parse3(&state.p2) else {
-        state.error = Some(t("Invalid P2 coordinates").to_string());
+        state.error = None;
         return;
     };
+    if !state.has_target {
+        let base = Baseline::from_world(Vec3::new(p1[0], p1[1], p1[2]), Vec3::new(p2[0], p2[1], p2[2]));
+        state.baseline_len = Some(base.length_2d());
+        state.baseline_ang = base.azimuth_deg();
+        state.baseline_slope = base.slope_pct();
+        state.error = None;
+        return;
+    }
     let Ok(at) = parse3(&state.target) else {
         state.error = Some(t("Invalid point coordinates").to_string());
         return;
@@ -557,6 +587,7 @@ fn recalc_from_ab_dz(app: &mut CadApp, state: &mut State) {
     let tol = parse1(&state.a_tolerance).unwrap_or(0.0);
     let mut params = json!({ "p1": p1, "p2": p2, "a": a, "b": b, "z": z, "aTolerance": tol });
     if let Some(lock_name) = state.locked.api_name()
+        && state.has_target
         && let Ok(at) = parse3(&state.target)
     {
         params = json!({
