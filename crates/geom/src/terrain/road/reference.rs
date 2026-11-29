@@ -44,6 +44,7 @@ impl ReferencePoint {
 pub struct ReferenceInput<'a> {
     pub number: u32,
     pub points: &'a [Vec3],
+    pub plan_only: bool,
     pub pipe: Option<Pipe>,
 }
 
@@ -53,6 +54,8 @@ pub struct SectionReference {
     pub number: u32,
     /// Section offset and elevation at the original line.
     pub line: Vec2,
+    #[serde(default, skip_serializing_if = "super::template::is_false")]
+    pub plan_only: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pipe: Option<Pipe>,
 }
@@ -69,6 +72,9 @@ impl SectionReference {
     }
 
     pub fn point(self, part: ReferencePoint) -> Option<Vec2> {
+        if self.plan_only {
+            return None;
+        }
         if part == ReferencePoint::Line {
             return Some(self.line);
         }
@@ -87,6 +93,7 @@ impl SectionReference {
 pub(super) struct ReferenceQuery<'a> {
     pub number: u32,
     pub pipe: Option<Pipe>,
+    pub plan_only: bool,
     pub used: bool,
     points: &'a [Vec3],
     segments: Vec<[Vec3; 2]>,
@@ -95,7 +102,10 @@ pub(super) struct ReferenceQuery<'a> {
 
 impl<'a> ReferenceQuery<'a> {
     pub(super) fn new(input: ReferenceInput<'a>, used: bool) -> Result<Self, String> {
-        let ReferenceInput { number, points, pipe } = input;
+        let ReferenceInput { number, points, plan_only, pipe } = input;
+        if plan_only && pipe.is_some() {
+            return Err(format!("Reference {number} needs an elevation to be used as a pipe."));
+        }
         if pipe.is_some_and(|pipe| !pipe.valid()) {
             return Err(format!("Reference {number} needs a positive pipe diameter within the drawing range."));
         }
@@ -107,7 +117,7 @@ impl<'a> ReferenceQuery<'a> {
             return Err(format!("Reference {number} needs a line with a horizontal extent."));
         }
         let index = indexed(segments.iter().map(|segment| segment.map(Vec3::xy)));
-        Ok(Self { number, pipe, used, points, segments, index })
+        Ok(Self { number, pipe, plan_only, used, points, segments, index })
     }
 
     pub(super) fn at(&self, center: Vec2, normal: Vec2) -> Option<SectionReference> {
@@ -125,10 +135,29 @@ impl<'a> ReferenceQuery<'a> {
         let line = self
             .index
             .locate_in_envelope_intersecting(search)
-            .filter_map(|entry| crossing(self.segments[entry.data], center, normal).map(|point| (point, entry.data)))
+            .filter_map(|entry| crossing(self.segments[entry.data], center, normal, 0.0).map(|point| (point, entry.data)))
             .min_by(|(left, i), (right, j)| left.x.abs().total_cmp(&right.x.abs()).then(i.cmp(j)))?
             .0;
-        Some(SectionReference { number: self.number, line, pipe: self.pipe })
+        Some(SectionReference { number: self.number, line, plan_only: self.plan_only, pipe: self.pipe })
+    }
+
+    /// Find the first intersection from the source along its bounded cross-section ray.
+    pub(super) fn width_offset(&self, center: Vec2, normal: Vec2, start: f64, limit: f64) -> Option<f64> {
+        if normal == Vec2::ZERO {
+            return None;
+        }
+        let search = envelope([center - normal * start, center - normal * (start + limit)]);
+        let sign = limit.signum();
+        let width = limit.abs();
+        self.index
+            .locate_in_envelope_intersecting(search)
+            .filter_map(|entry| {
+                let point = crossing(self.segments[entry.data], center, normal, start)?;
+                let distance = (point.x - start) * sign;
+                (-1e-8..=width + 1e-8).contains(&distance).then(|| distance.clamp(0.0, width))
+            })
+            .min_by(f64::total_cmp)
+            .map(|distance| sign * distance)
     }
 
     pub(super) fn add_stations(&self, axis: &[(f64, Vec3)], normals: &[Vec2], index: &EdgeTree, stations: &mut Vec<f64>, limits: [f64; 2]) {
@@ -136,7 +165,7 @@ impl<'a> ReferenceQuery<'a> {
     }
 }
 
-fn crossing([start, end]: [Vec3; 2], center: Vec2, normal: Vec2) -> Option<Vec2> {
+fn crossing([start, end]: [Vec3; 2], center: Vec2, normal: Vec2, near_offset: f64) -> Option<Vec2> {
     let from = start.xy() - center;
     let advance = end.xy() - start.xy();
     let distance = from.cross(normal);
@@ -146,7 +175,7 @@ fn crossing([start, end]: [Vec3; 2], center: Vec2, normal: Vec2) -> Option<Vec2>
         if distance.abs() > tolerance || (distance + change).abs() > tolerance {
             return None;
         }
-        -from.dot(advance) / advance.len2()
+        -(from + normal * near_offset).dot(advance) / advance.len2()
     } else {
         let fraction = -distance / change;
         let tolerance = tolerance / change.abs();

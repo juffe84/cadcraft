@@ -39,7 +39,7 @@ pub fn specs() -> Vec<CommandSpec> {
         CommandSpec::new("export", "Export...", run_export)
             .menu(&["File", "Export..."])
             .alias(&["exp"])
-            .params("{path? (else returns base64 `data`), format?: dxf|dwg|svg|png|pdf|laz|landxml (default: path extension), group?: LandXML surface name, unit?: LandXML drawing unit code, surveyCompatibility?: LandXML millimetre plan grid (default: false)} → {format, bytes, path? | data}")
+            .params("{path? (else returns base64 `data`), format?: dxf|dwg|svg|png|pdf|laz|landxml (default: path extension), group?: LandXML surface name, unit?: LandXML drawing unit code, surveyCompatibility?: LandXML millimetre plan grid (default: false), roadDesign?: generate LandXML from the given road design with invalid lines omitted} → {format, bytes, path? | data}")
             .noundo(),
         CommandSpec::new("preview", "Plot Preview", run_preview)
             .menu(&["File", "Plot Preview"])
@@ -386,6 +386,16 @@ fn run_export(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let file = format!("export.{format}");
     let drawing = s.doc()?;
+    let road = p
+        .get("roadDesign")
+        .map(|design| {
+            if !matches!(format.as_str(), "xml" | "landxml") {
+                return Err(bad("export", "Road design export requires LandXML output."));
+            }
+            super::terrain::road::export_drawing(drawing, design)
+        })
+        .transpose()?;
+    let drawing = road.as_ref().map_or(drawing, |(output, _)| output);
     let landxml = if matches!(format.as_str(), "xml" | "landxml") { landxml_drawing(drawing, p)? } else { None };
     let drawing = landxml.as_ref().unwrap_or(drawing);
     let survey = p
@@ -414,6 +424,15 @@ fn run_export(s: &mut Session, p: &Value) -> Result<Value> {
     };
     super::file::report_new_folder(s, &mut r, folder);
     super::file::report_loss(s, &mut r, &file);
+    if let Some((_, report)) = road {
+        r["roadWarnings"] = report["warnings"].clone();
+        if r["roadWarnings"].as_array().is_some_and(|warnings| !warnings.is_empty())
+            && let Some(path) = path
+        {
+            r["message"] =
+                json!(format!("Exported to {path} with incomplete road surfaces. See roadWarnings for affected layers and station ranges."));
+        }
+    }
     Ok(r)
 }
 

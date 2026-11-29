@@ -57,6 +57,7 @@ pub mod gpu;
 pub mod grip_dyn;
 pub mod i18n;
 pub mod icons;
+mod junction;
 pub mod keys;
 pub mod layers;
 pub mod managers;
@@ -386,6 +387,7 @@ pub struct CadApp {
     /// The Write Block dialog ([`wblock`]).
     pub wblock: wblock::State,
     earthwork: Option<earthwork::State>,
+    junction: Option<junction::State>,
     terrain_display_focus: bool,
     surface_editor: surface_editor::State,
     road_design: road_design::State,
@@ -458,6 +460,7 @@ impl CadApp {
             bedit: bedit::State::default(),
             wblock: wblock::State::default(),
             earthwork: None,
+            junction: None,
             terrain_display_focus: false,
             surface_editor: surface_editor::State::default(),
             road_design: road_design::State::default(),

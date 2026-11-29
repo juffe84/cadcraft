@@ -1,0 +1,1 @@
+Junction Fit identifies boundaries without a shared terrain seam and marks seams that remain outside the selected boundaries. The preview reports these locations before a build can replace saved output.

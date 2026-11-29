@@ -44,6 +44,9 @@ fn owned_road_sources(drawing: &Drawing, id: &str) -> impl Iterator<Item = Handl
 pub(super) fn set(drawing: &mut Drawing, index: usize, visible: bool) {
     let group = &drawing.groups[index];
     let mut handles = group.members.clone();
+    if let Some(id) = group.description.strip_prefix(cadcraft_doc::terrain::JUNCTION_SURFACE_PREFIX) {
+        handles.extend(group_members(drawing, &format!("{}{id}", cadcraft_doc::terrain::JUNCTION_LINES_PREFIX)));
+    }
     if let Some(id) = group.linked_terrain_id() {
         handles.extend(group_members(drawing, &format!("{}{id}", super::linked::FLAG_PREFIX)));
         handles.extend(owned_road_sources(drawing, id));

@@ -112,6 +112,23 @@ fn endpoint_station(axis: &[(f64, Vec3)], normals: &[Vec2], nearest: usize, endp
         .map(|(_, station)| station)
 }
 
+fn projected_station([a, b]: [(f64, Vec3); 2], point: Vec2) -> (f64, f64) {
+    let direction = b.1.xy() - a.1.xy();
+    let delta = point - a.1.xy();
+    let t = (delta.dot(direction) / direction.len2()).clamp(0.0, 1.0);
+    ((delta - direction * t).len2(), a.0 + (b.0 - a.0) * t)
+}
+
+/// Return the station on the closest centerline segment in plan.
+pub fn nearest_station(axis: &[(f64, Vec3)], point: Vec2) -> Option<f64> {
+    point.is_finite().then_some(())?;
+    axis.windows(2)
+        .filter(|pair| pair[0].1.xy() != pair[1].1.xy())
+        .map(|pair| projected_station([pair[0], pair[1]], point))
+        .min_by(|a, b| a.0.total_cmp(&b.0))
+        .map(|(_, station)| station)
+}
+
 fn roots(constant: f64, linear: f64, quadratic: f64) -> [Option<f64>; 2] {
     if quadratic.abs() <= 1e-14 * linear.abs().max(constant.abs()) {
         return [(linear != 0.0).then(|| -constant / linear), None];
@@ -146,8 +163,8 @@ mod reference;
 mod template;
 pub use reference::{Pipe, PipeLevel, ReferenceInput, ReferencePoint, SectionReference};
 pub use template::{
-    Extension, ExtensionDirection, ExtensionSide, ExtensionTarget, Mesh, Rule, Sampler, Section, SectionLayer, SectionNode, Template,
-    section_extension_hit, section_grade_hit, section_layer_grade_hit,
+    Connection, Construction, Extension, ExtensionDirection, ExtensionSegment, ExtensionSide, ExtensionTarget, Mesh, Rule, Sampler, Section,
+    SectionLayer, SectionNode, Template, section_extension_hit, section_grade_hit, section_layer_grade_hit,
 };
 
 /// Intersect width controls with each normal section. The crest pivots on the centerline.
@@ -273,8 +290,15 @@ mod tests {
                     offset: 0.0,
                     height: 0.0,
                     crossfall: [0.0; 2],
+                    crossfall_stations: None,
+                    crossfall_only: false,
                     edges: Some(&edges),
+                    edge_reference: None,
+                    max_width: None,
+                    end_width: None,
                     extension: None,
+                    connection: None,
+                    construction: None,
                     helper: false,
                 }],
             }],

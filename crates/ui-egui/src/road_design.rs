@@ -1,4 +1,6 @@
 //! Road surface form. All drawing changes go through registered commands.
+use std::collections::BTreeMap;
+
 use cadcraft_doc::road::{Design, Template, WidthControl};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -24,11 +26,44 @@ pub(crate) struct State {
     document: Option<u64>,
     axes: Vec<Axis>,
     roads: Vec<String>,
+    working_roads: BTreeMap<String, WorkingRoad>,
     design: Option<Design>,
     message: Option<String>,
     focus: bool,
+    show_surface_options: bool,
     section: sections::Editor,
     live: live::Preview,
+}
+
+struct WorkingRoad {
+    design: Design,
+    section: sections::Editor,
+}
+
+impl State {
+    fn road_names(&self) -> Vec<String> {
+        let mut names = self.roads.clone();
+        for design in self.working_roads.values().map(|road| &road.design).chain(self.design.iter()) {
+            if !names.iter().any(|name| name.eq_ignore_ascii_case(&design.name)) {
+                names.push(design.name.clone());
+            }
+        }
+        names
+    }
+
+    fn activate(&mut self, design: Design, section: sections::Editor) {
+        let next = design.name.to_ascii_lowercase();
+        self.working_roads.remove(&next);
+        self.section.cancel_station_pick();
+        let previous_section = std::mem::replace(&mut self.section, section);
+        if let Some(previous) = self.design.replace(design)
+            && !previous.name.eq_ignore_ascii_case(&next)
+        {
+            self.working_roads.insert(previous.name.to_ascii_lowercase(), WorkingRoad { design: previous, section: previous_section });
+        }
+        self.live = live::Preview::default();
+        self.message = None;
+    }
 }
 
 fn new_design(name: String) -> Design {
@@ -44,6 +79,8 @@ fn new_design(name: String) -> Design {
         top: Template { inherit: false, rules: Vec::new() },
         layers: Vec::new(),
         references: Vec::new(),
+        combination: None,
+        skip_invalid_lines: false,
     }
 }
 
@@ -52,20 +89,22 @@ fn set_axis(design: &mut Design, axis: &Axis) {
     design.range = axis.range;
 }
 
-fn fresh_design(app: &CadApp, axes: &[Axis]) -> Design {
+fn fresh_design(app: &CadApp, state: &State) -> Design {
     let doc = app.session.doc().ok();
+    let names = state.road_names();
     let name = std::iter::once(t("Road").to_owned())
         .chain((2..).map(|n| crate::tf!("Road {n}", n = n)))
         .find(|name| {
-            doc.is_none_or(|doc| {
-                let top = format!("{name} - Top");
-                let strings = format!("{top} - Lines");
-                !doc.groups.iter().any(|group| [&*name, &top, &strings].iter().any(|n| group.name.eq_ignore_ascii_case(n)))
-            })
+            !names.iter().any(|used| used.eq_ignore_ascii_case(name))
+                && doc.is_none_or(|doc| {
+                    let top = format!("{name} - Top");
+                    let strings = format!("{top} - Lines");
+                    !doc.groups.iter().any(|group| [&*name, &top, &strings].iter().any(|n| group.name.eq_ignore_ascii_case(n)))
+                })
         })
         .unwrap_or_else(|| t("Road").into());
     let mut design = new_design(name);
-    if let Some(axis) = axes.first() {
+    if let Some(axis) = state.axes.first() {
         set_axis(&mut design, axis);
     }
     design
@@ -73,6 +112,31 @@ fn fresh_design(app: &CadApp, axes: &[Axis]) -> Design {
 
 pub(crate) fn available(app: &CadApp) -> bool {
     app.session.state().is_ok_and(|d| d.space == cadcraft_doc::Space::Model && d.block_editor().is_none())
+}
+
+pub(crate) fn picking_station(app: &CadApp) -> bool {
+    app.ui.dialog.as_deref() == Some(DIALOG) && app.road_design.section.picking_station()
+}
+
+pub(crate) fn cancel_station_pick(app: &mut CadApp) -> bool {
+    if !picking_station(app) {
+        return false;
+    }
+    app.road_design.section.cancel_station_pick();
+    app.road_design.message = None;
+    true
+}
+
+pub(crate) fn pick_station(app: &mut CadApp, point: cadcraft_geom::Vec2) {
+    let Some(design) = &app.road_design.design else { return };
+    let [from, to] = design.range;
+    let params = json!({"axis":design.axis, "point":[point.x, point.y]});
+    app.road_design.message = match app.run("tin.road.station", params) {
+        Ok(value) => value["station"]
+            .as_f64()
+            .and_then(|station| app.road_design.section.pick_station(station.clamp(from, to), [from, to]).err().map(|message| t(message).to_owned())),
+        Err(error) => Some(error),
+    };
 }
 
 pub(crate) fn open(app: &mut CadApp) -> Result<Value, String> {
@@ -129,11 +193,80 @@ fn load_instructions(app: &mut CadApp) {
             .run("tin.road.instructions.load", json!({"path":path}))
             .and_then(|value| serde_json::from_value::<Design>(value).map_err(|error| error.to_string()))
             .map(|design| {
-                app.road_design.design = Some(design);
-                app.road_design.section = sections::Editor::default();
+                app.road_design.activate(design, sections::Editor::default());
             });
         set_instruction_status(app, result, "Road instructions loaded.")
     });
+}
+
+fn export_landxml(app: &mut CadApp, design: Design) {
+    let name = format!("{}.xml", design.name);
+    app.pick_then(Pick::Save(name), move |app, path| {
+        let result = app.run("export", json!({"path":path, "format":"landxml", "roadDesign":design}));
+        match &result {
+            Ok(value) => app.road_design.message = Some(road_status(value, "roadWarnings", "Road LandXML exported.")),
+            Err(error) => app.road_design.message = Some(error.clone()),
+        }
+        result
+    });
+}
+
+fn road_status(report: &Value, key: &str, success: &'static str) -> String {
+    let Some(warnings) = report[key].as_array().filter(|warnings| !warnings.is_empty()) else { return t(success).into() };
+    for warning in warnings {
+        if let Some(omission) = warning["omitted"].as_array().and_then(|items| items.first()) {
+            let name = warning["layer"].as_str().unwrap_or_default();
+            let lines = omission["lines"].as_array().into_iter().flatten().map(Value::to_string).collect::<Vec<_>>().join(", ");
+            let from = format!("{:.3}", omission["stations"][0].as_f64().unwrap_or_default());
+            let to = format!("{:.3}", omission["stations"][1].as_f64().unwrap_or_default());
+            return format!(
+                "{} {}",
+                t(success),
+                crate::tf!("Partial result. Lines {lines} on {name} omitted at {from}–{to}.", lines = lines, name = name, from = from, to = to)
+            );
+        }
+    }
+    format!("{} {}", t(success), t("Some road surfaces are incomplete."))
+}
+
+fn combination_controls(ui: &mut egui::Ui, design: &mut Design) {
+    let label = t("Skip Invalid Road Lines");
+    let skip = ui.checkbox(&mut design.skip_invalid_lines, label);
+    record_widget(ui, &skip, label, "checkbox", Some(design.skip_invalid_lines));
+    if design.layers.is_empty() {
+        return;
+    }
+    let label = t("Combine Road Surfaces (Lowest)");
+    let mut enabled = design.combination.is_some();
+    let checkbox = ui.checkbox(&mut enabled, label);
+    record_widget(ui, &checkbox, label, "checkbox", Some(enabled));
+    if checkbox.changed() {
+        let name = std::iter::once("Combined".to_owned())
+            .chain((2..).map(|n| format!("Combined {n}")))
+            .find(|name| !design.layers.iter().any(|layer| layer.name.eq_ignore_ascii_case(name)))
+            .unwrap_or_default();
+        design.combination =
+            enabled.then(|| cadcraft_doc::road::SurfaceCombination { base: "Top".into(), inset: design.layers[0].name.clone(), name });
+    }
+    if let Some(combination) = &mut design.combination {
+        ui.horizontal_wrapped(|ui| {
+            for (label, value) in [("Base Surface", &mut combination.base), ("Inset Surface", &mut combination.inset)] {
+                let caption = ui.label(t(label));
+                let response = craft_ui::ComboBox::from_id_salt(label)
+                    .selected_text(value.as_str())
+                    .show_ui(ui, |ui| {
+                        for name in std::iter::once("Top").chain(design.layers.iter().map(|layer| layer.name.as_str())) {
+                            if ui.selectable_label(value == name, name).clicked() {
+                                *value = name.to_owned();
+                            }
+                        }
+                    })
+                    .response
+                    .labelled_by(caption.id);
+                record_widget(ui, &response, t(label), "combobox", None);
+            }
+        });
+    }
 }
 
 pub(crate) fn dialog(app: &mut CadApp, ctx: &egui::Context, open: &mut bool) {
@@ -155,27 +288,30 @@ pub(crate) fn dialog(app: &mut CadApp, ctx: &egui::Context, open: &mut bool) {
             state.design = Some(match state.roads.first() {
                 Some(name) => load(app, name).unwrap_or_else(|error| {
                     state.message = Some(error);
-                    fresh_design(app, &state.axes)
+                    fresh_design(app, &state)
                 }),
-                None => fresh_design(app, &state.axes),
+                None => fresh_design(app, &state),
             });
         }
     }
 
     let selection: Vec<_> = app.session.selection().iter().map(|handle| handle.hex()).collect();
+    let roads = state.road_names();
+    let show_road_picker = roads.len() > 1 || !state.roads.is_empty();
     let mut load_name = None;
     let mut create = false;
     let mut build = false;
     let mut edit_surface = None;
     let mut save_file = false;
     let mut load_file = false;
+    let mut export_file = false;
     let bounds = ctx.content_rect();
-    let compact = bounds.height() < 400.0;
+    let compact = bounds.height() < 400.0 || bounds.width() < 760.0;
     egui::Window::new(t("Road Design"))
         .id(egui::Id::unique(DIALOG))
         .open(open)
-        .default_size(egui::vec2(580.0, 515.0))
-        .min_size(egui::vec2(340.0_f32.min(bounds.width()), 350.0_f32.min(bounds.height())))
+        .default_size(egui::vec2(960.0, 515.0))
+        .min_size(egui::vec2(if compact { 340.0_f32.min(bounds.width()) } else { 720.0 }, 350.0_f32.min(bounds.height())))
         .constrain_to(bounds)
         .resizable(true)
         .vscroll(compact)
@@ -184,66 +320,64 @@ pub(crate) fn dialog(app: &mut CadApp, ctx: &egui::Context, open: &mut bool) {
                 ui.set_min_height(ui.available_height());
             }
             let Some(design) = &mut state.design else { return };
-            if !state.roads.is_empty() {
+            if show_road_picker {
                 ui.horizontal_wrapped(|ui| {
-                    let caption = ui.label(t("Saved Road"));
+                    let caption = ui.label(t("Road"));
                     let response = craft_ui::ComboBox::from_id_salt("saved-road")
                         .selected_text(&design.name)
                         .show_ui(ui, |ui| {
-                            for name in &state.roads {
-                                if ui.selectable_label(*name == design.name, name).clicked() {
+                            for name in &roads {
+                                if ui.selectable_label(name.eq_ignore_ascii_case(&design.name), name).clicked()
+                                    && !name.eq_ignore_ascii_case(&design.name)
+                                {
                                     load_name = Some(name.clone());
                                 }
                             }
                         })
                         .response
                         .labelled_by(caption.id);
-                    record_widget(ui, &response, t("Saved Road"), "combobox", None);
+                    record_widget(ui, &response, t("Road"), "combobox", None);
                     create = choose_button(ui, "New Road");
-                });
-            }
-            if state.axes.len() > 1 || design.axis.is_empty() {
-                ui.horizontal_wrapped(|ui| {
-                    if !state.axes.is_empty() {
-                        let caption = ui.label(t("Centerline"));
-                        let active = state.axes.iter().find(|axis| axis.handle == design.axis);
-                        let combo = craft_ui::ComboBox::from_id_salt("road-axis")
-                            .selected_text(active.map_or(t("Choose a centerline"), |axis| &axis.name))
-                            .show_ui(ui, |ui| {
-                                let mut picked = None;
-                                for axis in &state.axes {
-                                    if ui.selectable_label(axis.handle == design.axis, &axis.name).clicked() {
-                                        picked = Some(axis);
-                                    }
-                                }
-                                picked
-                            });
-                        record_widget(ui, &combo.response.labelled_by(caption.id), t("Centerline"), "combobox", None);
-                        if let Some(axis) = combo.inner.flatten() {
-                            set_axis(design, axis);
-                        }
-                    }
-                    if choose_button(ui, "Use Selected Centerline") {
-                        state.message = match selection.as_slice() {
-                            [handle] => match app
-                                .run("tin.road.axis", json!({"handle":handle}))
-                                .and_then(|value| serde_json::from_value::<Axis>(value).map_err(|e| e.to_string()))
-                            {
-                                Ok(axis) => {
-                                    set_axis(design, &axis);
-                                    None
-                                }
-                                Err(message) => Some(message),
-                            },
-                            _ => Some(t("Select one open line or polyline on the canvas.").into()),
-                        };
-                    }
                 });
             }
             if !design.axis.is_empty() {
                 state.section.layers(ui, design, &mut state.message);
             }
             ui.horizontal_wrapped(|ui| {
+                if !state.axes.is_empty() {
+                    let caption = ui.label(t("Centerline"));
+                    let active = state.axes.iter().find(|axis| axis.handle == design.axis);
+                    let combo = craft_ui::ComboBox::from_id_salt("road-axis")
+                        .selected_text(active.map_or(if design.axis.is_empty() { t("Choose a centerline") } else { &design.axis }, |axis| &axis.name))
+                        .show_ui(ui, |ui| {
+                            let mut picked = None;
+                            for axis in &state.axes {
+                                if ui.selectable_label(axis.handle == design.axis, &axis.name).clicked() {
+                                    picked = Some(axis);
+                                }
+                            }
+                            picked
+                        });
+                    record_widget(ui, &combo.response.labelled_by(caption.id), t("Centerline"), "combobox", None);
+                    if let Some(axis) = combo.inner.flatten() {
+                        set_axis(design, axis);
+                    }
+                }
+                if choose_button(ui, "Use Selected Centerline") {
+                    state.message = match selection.as_slice() {
+                        [handle] => match app
+                            .run("tin.road.axis", json!({"handle":handle}))
+                            .and_then(|value| serde_json::from_value::<Axis>(value).map_err(|e| e.to_string()))
+                        {
+                            Ok(axis) => {
+                                set_axis(design, &axis);
+                                None
+                            }
+                            Err(message) => Some(message),
+                        },
+                        _ => Some(t("Select one open line or polyline on the canvas.").into()),
+                    };
+                }
                 let label = t("Section Interval");
                 let caption = ui.label(label);
                 let response =
@@ -257,30 +391,64 @@ pub(crate) fn dialog(app: &mut CadApp, ctx: &egui::Context, open: &mut bool) {
                         load_file = choose_button(ui, "Load Instructions…");
                     }
                 }
+                if !design.axis.is_empty() {
+                    let label = t("Road Surface Options");
+                    let button = ui.add(egui::Button::new(label).selected(state.show_surface_options));
+                    if button.clicked() {
+                        state.show_surface_options = !state.show_surface_options;
+                    }
+                    record_widget(ui, &button, label, "button", Some(state.show_surface_options));
+                    ui.ctx().accesskit_node_builder(button.id, |node| node.set_expanded(state.show_surface_options));
+                }
+                if !show_road_picker {
+                    create = choose_button(ui, "New Road");
+                }
             });
-            state.section.graph(app, ui, design);
+            if state.show_surface_options && !design.axis.is_empty() {
+                ui.group(|ui| combination_controls(ui, design));
+            }
+            if compact || design.axis.is_empty() {
+                state.section.graph(app, ui, design);
+            } else {
+                ui.columns(2, |columns| {
+                    let left = &mut columns[0];
+                    state.section.graph(app, left, design);
+                    let footer = 2.0 * (left.spacing().interact_size.y + left.spacing().item_spacing.y);
+                    egui::ScrollArea::vertical()
+                        .id_salt("road-instruction-form")
+                        .min_scrolled_height(0.0)
+                        .max_height((left.available_height() - footer).max(96.0))
+                        .show(left, |ui| {
+                            state.section.reference_controls(app, ui, design, &selection, &mut state.message);
+                            state.section.instruction_form(ui, &mut app.session, design, &selection, &mut state.message);
+                        });
+                    let ui = &mut columns[1];
+                    ui.strong(t("Instructions"));
+                    egui::ScrollArea::vertical()
+                        .id_salt("road-instructions")
+                        .min_scrolled_height(0.0)
+                        .max_height((ui.available_height() - footer).max(96.0))
+                        .show(ui, |ui| state.section.instruction_list(ui, design, &mut state.message));
+                });
+            }
             if let Some(status) = state.live.status() {
                 let response = ui.label(status);
                 ui.ctx().accesskit_node_builder(response.id, |node| node.set_live(egui::accesskit::Live::Polite));
             }
             if !design.axis.is_empty() {
                 ui.separator();
-                let mut instructions = |ui: &mut egui::Ui| {
-                    state.section.reference_controls(app, ui, design, &selection, &mut state.message);
-                    state.section.instructions(ui, &mut app.session, design, &selection, &mut state.message);
-                };
                 if compact {
-                    instructions(ui);
-                } else {
-                    let footer = 2.0 * (ui.spacing().interact_size.y + ui.spacing().item_spacing.y);
-                    egui::ScrollArea::vertical()
-                        .min_scrolled_height(0.0)
-                        .max_height((ui.available_height() - footer).max(42.0))
-                        .show(ui, instructions);
+                    state.section.reference_controls(app, ui, design, &selection, &mut state.message);
+                    state.section.instruction_form(ui, &mut app.session, design, &selection, &mut state.message);
+                    ui.strong(t("Instructions"));
+                    state.section.instruction_list(ui, design, &mut state.message);
                 }
                 ui.horizontal_wrapped(|ui| {
                     if design.top.inherit || !design.top.rules.is_empty() {
                         build = enabled_button(ui, "Build Road Surfaces", !state.section.is_editing());
+                        if app.services.pick_save.is_some() {
+                            export_file = enabled_button(ui, "Export Road LandXML…", !state.section.is_editing());
+                        }
                     }
                     let surface = format!("{} - {}", design.name, state.section.selected_layer(design));
                     if app.session.doc().is_ok_and(|doc| {
@@ -298,19 +466,18 @@ pub(crate) fn dialog(app: &mut CadApp, ctx: &egui::Context, open: &mut bool) {
         });
 
     if let Some(name) = load_name {
-        match load(app, &name) {
-            Ok(design) => {
-                state.design = Some(design);
-                state.section = sections::Editor::default();
-                state.message = None;
+        if let Some(working) = state.working_roads.remove(&name.to_ascii_lowercase()) {
+            state.activate(working.design, working.section);
+        } else {
+            match load(app, &name) {
+                Ok(design) => state.activate(design, sections::Editor::default()),
+                Err(error) => state.message = Some(error),
             }
-            Err(error) => state.message = Some(error),
         }
     }
     if create {
-        state.design = Some(fresh_design(app, &state.axes));
-        state.section = sections::Editor::default();
-        state.message = None;
+        let design = fresh_design(app, &state);
+        state.activate(design, sections::Editor::default());
     }
     if let Some(name) = edit_surface {
         state.message = crate::surface_editor::open_surface(app, &name).err();
@@ -319,9 +486,9 @@ pub(crate) fn dialog(app: &mut CadApp, ctx: &egui::Context, open: &mut bool) {
         design.name = design.name.trim().to_owned();
         design.crossfall.sort_by(|a, b| a.station.total_cmp(&b.station));
         state.message = match serde_json::to_value(&design).map_err(|e| e.to_string()).and_then(|value| app.run("tin.road.build", value)) {
-            Ok(_) => {
+            Ok(report) => {
                 let _ = reload(app, &mut state);
-                Some(t("Road surfaces updated.").into())
+                Some(road_status(&report, "warnings", "Road surfaces updated."))
             }
             Err(error) => Some(error),
         };
@@ -332,10 +499,15 @@ pub(crate) fn dialog(app: &mut CadApp, ctx: &egui::Context, open: &mut bool) {
     {
         state.live.update(ctx, drawing.doc.clone(), drawing.revision, design);
     }
+    if !*open {
+        state.section.cancel_station_pick();
+    }
     app.road_design = state;
     if save_file && let Some(design) = app.road_design.design.clone() {
         save_instructions(app, design);
     } else if load_file {
         load_instructions(app);
+    } else if export_file && let Some(design) = app.road_design.design.clone() {
+        export_landxml(app, design);
     }
 }

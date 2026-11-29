@@ -9,6 +9,7 @@ use crate::{Accept, Input, Interactive, Prompt, Result, Session, Step};
 use super::machines::{SelOutcome, SelectPhase};
 
 mod edit;
+mod junction;
 pub(crate) mod linked;
 pub(crate) mod road;
 mod visibility;
@@ -47,6 +48,7 @@ pub fn specs() -> Vec<CommandSpec> {
     ];
     commands.extend(edit::specs());
     commands.extend(road::specs());
+    commands.extend(junction::specs());
     commands.extend(linked::specs());
     commands
 }
@@ -219,7 +221,7 @@ fn list_surfaces(s: &mut Session, params: &Value) -> Result<Value> {
         .filter(|g| {
             (linked && g.linked_terrain_id().is_some())
                 || (road && !g.members.is_empty() && g.description.starts_with(cadcraft_doc::road::SURFACE_PREFIX))
-                || ((!editable || g.description == cadcraft_doc::TIN_GROUP_DESCRIPTION)
+                || ((!editable || g.is_standalone_terrain_surface())
                     && !g.members.is_empty()
                     && g.members.len() <= MAX_VERTICES * 2
                     && g.members.iter().all(|&h| doc.model.get(h).is_some_and(|entity| triangle(&entity.kind).is_some())))

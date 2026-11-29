@@ -94,16 +94,27 @@ pub(crate) fn paint_preview(app: &CadApp, painter: &Painter, project: impl Fn(Ve
     let mut fill = egui::Mesh::default();
     let mut edges = Vec::new();
     let clip = painter.clip_rect();
+    let combination = state
+        .design
+        .as_ref()
+        .and_then(|design| design.combination.as_ref())
+        .filter(|combination| state.live.layers().iter().any(|layer| layer.name == combination.name));
     for (index, layer) in state.live.layers().iter().enumerate() {
-        let color = if index == active { tokens.accent } else { tokens.text_dim };
-        let edge = Stroke::new(if index == active { 1.2 } else { 0.8 }, color);
+        if combination
+            .is_some_and(|combination| layer.name.eq_ignore_ascii_case(&combination.base) || layer.name.eq_ignore_ascii_case(&combination.inset))
+        {
+            continue;
+        }
+        let selected = index == active || combination.is_some_and(|combination| layer.name == combination.name);
+        let color = if selected { tokens.accent } else { tokens.text_dim };
+        let edge = Stroke::new(if selected { 1.2 } else { 0.8 }, color);
         for triangle in &layer.triangles {
             let [Some(a), Some(b), Some(c)] = triangle.map(&project) else { continue };
             let bounds = Rect::from_points(&[a, b, c]);
             if !bounds.intersects(clip) {
                 continue;
             }
-            if index == active {
+            if selected {
                 let base = fill.vertices.len() as u32;
                 for point in [a, b, c] {
                     fill.colored_vertex(point, color.linear_multiply(0.18));

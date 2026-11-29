@@ -184,6 +184,30 @@ fn triangulation(paths: &[Vec<Pixel>]) -> Result<(Mesh, Vec<Pixel>), &'static st
     Ok((mesh, pixels))
 }
 
+/// Build a planar arrangement after snapping crossings and nearby endpoints
+/// to a common grid. No constraint needs splitting during triangulation.
+pub(super) fn triangulate_surface_paths(paths: &[Vec<Vec2>], step: f64) -> Result<Vec<[Vec2; 3]>, &'static str> {
+    let grid = Grid::new(Vec2::ZERO, step)?;
+    let mut seen = HashSet::new();
+    let mut edges = Vec::new();
+    for path in paths {
+        for pair in path.windows(2) {
+            let edge = [pair[0], pair[1]].map(|point| grid.local(point));
+            let mut key = edge.map(|point| [point.x.to_bits(), point.y.to_bits()]);
+            key.sort_unstable();
+            if edge[0] != edge[1] && seen.insert(key) {
+                edges.push(edge);
+            }
+            if edges.len() > MAX_SEGMENTS {
+                return Err("The combined terrain exceeds the edge limit.");
+            }
+        }
+    }
+    let routed = node(&edges).map_err(|_| "The combined terrain exceeds the working grid or intersection limits.")?;
+    let (mesh, pixels) = triangulation(&routed).map_err(|_| "Could not resolve the combined terrain edges on the working grid.")?;
+    Ok(mesh.inner_faces().map(|face| face.vertices().map(|vertex| grid.world(pixels[vertex.index()]))).collect())
+}
+
 fn weights([a, b, c]: Triangle, p: Vec2) -> Option<[f64; 3]> {
     let (ab, ac, ap) = ((b - a).xy(), (c - a).xy(), p - a.xy());
     let det = ab.cross(ac);

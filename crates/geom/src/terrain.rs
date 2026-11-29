@@ -5,17 +5,24 @@ use spade::{ConstrainedDelaunayTriangulation, HasPosition, Point2, Triangulation
 
 use crate::{Vec2, Vec3, point_in_polygon};
 
+mod drape;
 mod edit;
 mod grading;
 mod grid;
 mod linked;
 pub mod road;
+pub use drape::SurfaceDrape;
 pub use edit::{MAX_BOUNDARY_POINTS, clip_surface, imprint_breakline, signed_area2, swap_diagonal};
 pub use grading::{GradeTarget, grade_path};
 pub use grid::{snap_terrain_mesh, snap_terrain_paths};
 pub use linked::triangulate_linked;
 
 pub type Triangle = [Vec3; 3];
+
+mod envelope;
+pub use envelope::lower_surface;
+mod junction;
+pub use junction::{JunctionBoundaryIssue, JunctionFitError, JunctionLayer, JunctionPair, JunctionResult, fit_junction};
 type Key = [u64; 3];
 
 #[derive(Clone)]
@@ -223,17 +230,9 @@ fn integral(polygon: &[Vec3]) -> f64 {
 
 /// Compare a pair of piecewise-linear surface triangles over their common XY footprint.
 pub fn triangle_earthwork(existing: Triangle, design: Triangle) -> Earthwork {
-    let [a, b, c] = design.map(Vec3::xy);
-    let area = (b - a).cross(c - a);
-    if area == 0.0 || xy_area(existing[0].xy(), existing[1].xy(), existing[2].xy()) == 0.0 {
+    let overlap = triangle_overlap(existing, design);
+    if overlap.len() < 3 {
         return Earthwork::default();
-    }
-    let mut overlap = existing.map(Vec3::xy).to_vec();
-    for (p, q) in [(a, b), (b, c), (c, a)] {
-        overlap = clip(&overlap, |point| (q - p).cross(point - p) * area.signum(), |u, v, t| u + (v - u) * t);
-        if overlap.len() < 3 {
-            return Earthwork::default();
-        }
     }
     let footprint = overlap[1..].windows(2).map(|pair| xy_area(overlap[0], pair[0], pair[1])).sum();
     let delta = overlap.into_iter().map(|p| p.to3(plane(design, p) - plane(existing, p))).collect::<Vec<_>>();
@@ -241,6 +240,22 @@ pub fn triangle_earthwork(existing: Triangle, design: Triangle) -> Earthwork {
     let fill = integral(&clip(&delta, |p| p.z, interpolate));
     let cut = -integral(&clip(&delta, |p| -p.z, interpolate));
     Earthwork { cut, fill, area: footprint }
+}
+
+fn triangle_overlap(existing: Triangle, design: Triangle) -> Vec<Vec2> {
+    let [a, b, c] = design.map(Vec3::xy);
+    let area = (b - a).cross(c - a);
+    if area == 0.0 || xy_area(existing[0].xy(), existing[1].xy(), existing[2].xy()) == 0.0 {
+        return Vec::new();
+    }
+    let mut overlap = existing.map(Vec3::xy).to_vec();
+    for (p, q) in [(a, b), (b, c), (c, a)] {
+        overlap = clip(&overlap, |point| (q - p).cross(point - p) * area.signum(), |u, v, t| u + (v - u) * t);
+        if overlap.len() < 3 {
+            return Vec::new();
+        }
+    }
+    overlap
 }
 
 /// Join sections at shared endpoints. At a saddle, each incident branch stays separate.

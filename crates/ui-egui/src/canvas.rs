@@ -944,7 +944,12 @@ pub fn show(app: &mut CadApp, ui: &mut egui::Ui) {
     };
     // A clipped active viewport's outline (picks and its heavy border follow it).
     let active_clip = app.session.state().ok().and_then(|st| st.active_viewport().and_then(|(h, v)| cadcraft_render::viewport_clip(&st.doc, h, &v)));
-    let cloud_select = if app.session.state().is_ok_and(|state| state.doc.point_cloud.is_some()) {
+    let road_pick = model && crate::road_design::picking_station(app) && !app.session.prompting();
+    if road_pick && inside && pressed_secondary {
+        crate::road_design::cancel_station_pick(app);
+    }
+    let pressed_secondary = pressed_secondary && !road_pick;
+    let cloud_select = if !road_pick && app.session.state().is_ok_and(|state| state.doc.point_cloud.is_some()) {
         let can_select = inside && !on_menu && !middle_down && app.cmd.options.is_none();
         cloud_selection::input(app, &resp, rect, &point_cloud::plan_camera(&xf), can_select)
     } else {
@@ -958,7 +963,7 @@ pub fn show(app: &mut CadApp, ui: &mut egui::Ui) {
         use crate::surface_editor::{DRAW_SOURCE, REMOVE_CROSSED, RESTORE_CROSSED};
         matches!(run.id.as_str(), DRAW_SOURCE | REMOVE_CROSSED | RESTORE_CROSSED)
     });
-    let source_pick = model && crate::surface_editor::picking_source(app);
+    let source_pick = model && !road_pick && crate::surface_editor::picking_source(app);
     if source_pick {
         let at = hover_pos.filter(|_| inside && !on_menu && !middle_down);
         terrain_source::plan(app, &xf, at, terrain_click, &painter);
@@ -966,7 +971,7 @@ pub fn show(app: &mut CadApp, ui: &mut egui::Ui) {
     let Some(hatch_dialog) = handle_double_click(
         app,
         DoubleClickContext {
-            inside: inside && !cloud_select && !source_pick,
+            inside: inside && !cloud_select && !source_pick && !road_pick,
             double: dbl_primary,
             hover: hover_pos,
             xf,
@@ -995,9 +1000,21 @@ pub fn show(app: &mut CadApp, ui: &mut egui::Ui) {
     }
     let idle_double = dbl_primary && app.session.running.is_none();
     let grip_clicks = !hatch_dialog && !idle_double;
-    let click_used = source_pick || cloud_select || handle_presses(app, ui, &PressContext { rect, xf, inside, middle_down, mods, grip_clicks });
+    let click_used =
+        road_pick || source_pick || cloud_select || handle_presses(app, ui, &PressContext { rect, xf, inside, middle_down, mods, grip_clicks });
 
     let (raw_world, dyn_frame) = update_canvas_cursor(app, ui, &xf, inside, hover_pos);
+    if road_pick
+        && inside
+        && !on_menu
+        && !middle_down
+        && resp.clicked_by(egui::PointerButton::Primary)
+        && let Some(point) = app.canvas.cursor
+    {
+        resp.request_focus();
+        crate::road_design::pick_station(app, point);
+        ui.ctx().request_repaint();
+    }
 
     // A click on the Dynamic Input options menu picks the keyword; elsewhere it closes the menu.
     let mut picked = false;
@@ -1411,6 +1428,7 @@ fn paint_canvas(frame: CanvasPaint<'_>) {
         }
     }
     crate::road_design::paint_preview(app, painter, |p| Some(xf.to_screen(p.xy())));
+    crate::junction::paint_preview(app, painter, |p| Some(xf.to_screen(p.xy())));
     crate::surface_editor::paint_sources(app, painter, |p| Some(xf.to_screen(p.xy())));
     paint_pointer_overlay(
         &mut CanvasPaint {

@@ -1031,7 +1031,11 @@ impl Group {
     }
 
     pub fn is_terrain_surface(&self) -> bool {
-        self.description == TIN_GROUP_DESCRIPTION || self.linked_terrain_id().is_some() || self.description.starts_with(crate::road::SURFACE_PREFIX)
+        self.is_standalone_terrain_surface() || self.linked_terrain_id().is_some() || self.description.starts_with(crate::road::SURFACE_PREFIX)
+    }
+
+    pub fn is_standalone_terrain_surface(&self) -> bool {
+        self.description == TIN_GROUP_DESCRIPTION || self.description.starts_with(crate::terrain::JUNCTION_SURFACE_PREFIX)
     }
 }
 

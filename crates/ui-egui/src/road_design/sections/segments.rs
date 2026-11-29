@@ -26,12 +26,13 @@ pub(super) enum SegmentPick {
     Source,
     Target(SegmentId),
     TargetFromPoint,
+    AlternativeTarget,
 }
 
 impl SegmentPick {
     fn accepts(self, segment: Segment) -> bool {
         match self {
-            Self::Source | Self::TargetFromPoint => true,
+            Self::Source | Self::TargetFromPoint | Self::AlternativeTarget => true,
             Self::Target(source) => segment.id != source,
         }
     }
@@ -60,7 +61,20 @@ impl Segment {
             .flat_map(|(layer, section)| {
                 let project = &project;
                 let surface = section.nodes.iter().copied().filter(|node| !node.helper);
-                surface.clone().zip(surface.skip(1)).map(move |(left, right)| Self::from_nodes(layer, [left, right], project))
+                let pairs: Vec<_> = if section.connections_only {
+                    section
+                        .connections
+                        .iter()
+                        .filter_map(|[a, b]| {
+                            let a = surface.clone().find(|node| node.number == *a)?;
+                            let b = surface.clone().find(|node| node.number == *b)?;
+                            Some(if a.offset <= b.offset { [a, b] } else { [b, a] })
+                        })
+                        .collect()
+                } else {
+                    surface.clone().zip(surface.skip(1)).map(|(a, b)| [a, b]).collect()
+                };
+                pairs.into_iter().map(move |nodes| Self::from_nodes(layer, nodes, project))
             })
             .collect()
     }
@@ -126,28 +140,34 @@ impl Segment {
             .copied()
             .filter(|segment| pick.accepts(*segment))
             .filter_map(|segment| {
-                let [first, last] = segment.screen;
-                let delta = last - first;
-                let length_squared = delta.length_sq();
-                if length_squared < 1.0 {
-                    return None;
-                }
-                let fraction = ((pointer - first).dot(delta) / length_squared).clamp(0.0, 1.0);
-                let distance = pointer.distance(first + delta * fraction);
+                let distance = segment.pick_distance(pointer)?;
                 let preferred_layer = match pick {
                     SegmentPick::Source => segment.id.layer == active,
-                    SegmentPick::Target(_) | SegmentPick::TargetFromPoint => segment.id.layer != active,
+                    SegmentPick::Target(_) | SegmentPick::TargetFromPoint | SegmentPick::AlternativeTarget => segment.id.layer != active,
                 };
-                (distance <= 9.0).then_some((distance + if preferred_layer { 0.0 } else { 1.0 }, segment))
+                Some((distance + if preferred_layer { 0.0 } else { 1.0 }, segment))
             })
             .min_by(|(a, _), (b, _)| a.total_cmp(b))
             .map(|(_, segment)| segment)
+    }
+
+    pub(super) fn pick_distance(self, pointer: Pos2) -> Option<f32> {
+        let [first, last] = self.screen;
+        let delta = last - first;
+        let length_squared = delta.length_sq();
+        if length_squared < 1.0 {
+            return None;
+        }
+        let fraction = ((pointer - first).dot(delta) / length_squared).clamp(0.0, 1.0);
+        let distance = pointer.distance(first + delta * fraction);
+        (distance <= 9.0).then_some(distance)
     }
 
     pub(super) fn choice(ui: &mut egui::Ui, layers: &[SectionLayer], segments: &[Self], pick: SegmentPick) -> Option<Self> {
         let caption = match pick {
             SegmentPick::Source => t("Source Segment"),
             SegmentPick::Target(_) | SegmentPick::TargetFromPoint => t("Target Segment"),
+            SegmentPick::AlternativeTarget => t("Alternative Target Segment"),
         };
         let mut chosen = None;
         ui.horizontal_wrapped(|ui| {

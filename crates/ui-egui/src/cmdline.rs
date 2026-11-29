@@ -429,6 +429,9 @@ pub fn keyboard(app: &mut CadApp, ctx: &egui::Context) {
 /// What Escape does, and the right-click or menu "Cancel" that stand for it: what was typed so far
 /// goes, and so does the running command.
 pub fn escape(app: &mut CadApp) {
+    if crate::road_design::cancel_station_pick(app) {
+        return;
+    }
     app.cmd.buffer.clear();
     app.cmd.preedit.clear();
     app.canvas.cloud_rectangle = None;

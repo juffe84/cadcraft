@@ -139,10 +139,21 @@ fn write_surface(out: &mut Vec<u8>, drawing: &Drawing, group: &Group, remaining:
 }
 
 fn write_sources(out: &mut Vec<u8>, drawing: &Drawing, group: &Group, remaining: &mut usize, step: Option<f64>) -> Result<()> {
-    let Some(id) = group.linked_terrain_id() else { return Ok(()) };
+    let (members, road_lines) = if let Some(id) = group.linked_terrain_id() {
+        (group_members(drawing, &format!("{SOURCE_PREFIX}{id}")), false)
+    } else if let Some(id) = group.description.strip_prefix(cadcraft_doc::road::SURFACE_PREFIX) {
+        let tag = format!("{}{id}", cadcraft_doc::road::STRING_PREFIX);
+        let name = format!("{} - Lines", group.name);
+        let Some(lines) = drawing.groups.iter().find(|lines| lines.description == tag && lines.name == name) else { return Ok(()) };
+        (lines.members.as_slice(), true)
+    } else if let Some(id) = group.description.strip_prefix(cadcraft_doc::terrain::JUNCTION_SURFACE_PREFIX) {
+        (group_members(drawing, &format!("{}{id}", cadcraft_doc::terrain::JUNCTION_LINES_PREFIX)), false)
+    } else {
+        return Ok(());
+    };
     let mut handles = Vec::new();
     let mut paths = Vec::new();
-    for &handle in group_members(drawing, &format!("{SOURCE_PREFIX}{id}")) {
+    for &handle in members {
         let entity = drawing.model.get(handle).ok_or_else(|| error(format!("missing terrain source {}", handle.hex())))?;
         let mut path = source_vertices(entity, *remaining).map_err(error)?;
         *remaining -= path.len();
@@ -153,7 +164,12 @@ fn write_sources(out: &mut Vec<u8>, drawing: &Drawing, group: &Group, remaining:
         if path.is_empty() {
             return Err(error(format!("empty terrain source {}", handle.hex())));
         }
-        handles.push(handle.hex());
+        let label = if road_lines {
+            cadcraft_doc::road::line_number(&entity.common).map_or_else(|| handle.hex(), |number| format!("Line {number} ({})", handle.hex()))
+        } else {
+            handle.hex()
+        };
+        handles.push(label);
         paths.push(path);
     }
     let (lines, points) = source_records(handles, paths, step)?;

@@ -268,6 +268,10 @@ fn build(d: &Drawing, sources: &[Handle]) -> Result<Mesh> {
     build_with_plan(d, sources, None)
 }
 
+pub(super) fn xy_key(p: Vec2) -> [u64; 2] {
+    [p.x, p.y].map(|x| if x == 0.0 { 0 } else { x.to_bits() })
+}
+
 fn build_with_plan(d: &Drawing, sources: &[Handle], plan: Option<Vec<[Vec2; 3]>>) -> Result<Mesh> {
     if sources.is_empty() || sources.len() > MAX_VERTICES {
         return Err(bad(LINK, "Select source points or breakline objects for the surface."));
@@ -313,7 +317,7 @@ fn build_with_plan(d: &Drawing, sources: &[Handle], plan: Option<Vec<[Vec2; 3]>>
     let mut triangles = Vec::with_capacity(triangles_xy.len());
     for [a, b, c] in triangles_xy {
         let mut point = |p: Vec2| -> Result<Vec3> {
-            let key = [p.x, p.y].map(|x| if x == 0.0 { 0 } else { x.to_bits() });
+            let key = xy_key(p);
             if let Some(&z) = heights.get(&key) {
                 return Ok(p.to3(z));
             }
@@ -428,7 +432,7 @@ fn geometry_changed(a: &Drawing, b: &Drawing, h: Handle) -> bool {
     }
 }
 
-fn road_plan(old: &Drawing, current: &Drawing, id: &str, group: &Group, handles: &[Handle]) -> Option<Vec<[Vec2; 3]>> {
+fn rebuild_road_copy(old: &Drawing, current: &Drawing, id: &str, group: &Group, handles: &[Handle]) -> Option<Result<Mesh>> {
     let previous = old.groups.iter().find(|group| group.linked_terrain_id() == Some(id))?;
     if group.members.is_empty()
         || group.members != previous.members
@@ -439,15 +443,36 @@ fn road_plan(old: &Drawing, current: &Drawing, id: &str, group: &Group, handles:
     {
         return None;
     }
+    let mut changes = HashMap::new();
+    let mut edited_line = false;
     for &handle in handles.iter().filter(|&&handle| geometry_changed(old, current, handle)) {
         let before = old.model.get(handle)?;
         let after = current.model.get(handle)?;
-        let (EntityKind::Polyline3d(before), EntityKind::Polyline3d(after)) = (&before.kind, &after.kind) else { return None };
-        if before.closed != after.closed || before.points.iter().map(|point| point.xy()).ne(after.points.iter().map(|point| point.xy())) {
-            return None;
+        match (&before.kind, &after.kind) {
+            (EntityKind::Point(a), EntityKind::Point(b))
+                if a.p.xy() == b.p.xy() && cadcraft_doc::road::metadata(&before.common, cadcraft_doc::road::EDIT_APP).is_some() =>
+            {
+                changes.insert(xy_key(a.p.xy()), b.p.z - a.p.z);
+            }
+            (EntityKind::Polyline3d(a), EntityKind::Polyline3d(b))
+                if a.closed == b.closed && a.points.iter().map(|point| point.xy()).eq(b.points.iter().map(|point| point.xy())) =>
+            {
+                edited_line = true;
+            }
+            _ => return None,
         }
     }
-    group.members.iter().map(|&handle| super::triangle(&current.model.get(handle)?.kind).map(|face| face.map(Vec3::xy))).collect()
+    let faces = group.members.iter().map(|&handle| super::triangle(&current.model.get(handle)?.kind));
+    if !edited_line && !changes.is_empty() {
+        // Keep the overlay's coverage, including any existing elevation steps.
+        let triangles = faces
+            .map(|face| face.map(|face| face.map(|p| p.xy().to3(p.z + changes.get(&xy_key(p.xy())).copied().unwrap_or_default()))))
+            .collect::<Option<Vec<_>>>()?;
+        return Some(Ok(Mesh { triangles, flags: Vec::new(), flag_size: 1.0 }));
+    }
+    // A height edit can reuse the exact road footprint, including scoped edges and cuts.
+    let plan = faces.map(|face| face.map(|face| face.map(Vec3::xy))).collect::<Option<_>>()?;
+    Some(build_with_plan(current, handles, Some(plan)))
 }
 
 /// Rebuild inside the source command's undo transaction, after other geometry updates.
@@ -481,11 +506,9 @@ pub(crate) fn after_command(s: &mut Session, before: Option<&Arc<Drawing>>, uid:
     for (id, group, handles) in jobs {
         let Ok(d) = s.doc() else { return };
         let Some(at) = d.groups.iter().position(|g| g.linked_terrain_id() == Some(&id)) else { continue };
-        let result = if let Some(plan) = road_plan(old, d, &id, &d.groups[at], &handles) {
-            // A height edit can reuse the exact road footprint, including scoped edges and cuts.
-            build_with_plan(d, &handles, Some(plan)).or_else(|_| build(d, &handles))
-        } else {
-            build(d, &handles)
+        let result = match rebuild_road_copy(old, d, &id, &d.groups[at], &handles) {
+            Some(result) => result.or_else(|_| build(d, &handles)),
+            None => build(d, &handles),
         };
         let mut next = d.clone();
         let (mesh, message) = match result {

@@ -261,7 +261,7 @@ fn validate_breakline(line: &[Vec3]) -> Result<(), &'static str> {
     Ok(())
 }
 
-fn validate_outline(outline: &[Vec2]) -> Result<(), &'static str> {
+pub(super) fn validate_outline(outline: &[Vec2]) -> Result<(), &'static str> {
     if !(3..=MAX_BOUNDARY_POINTS).contains(&outline.len()) {
         return Err("A closed boundary needs 3 to 1,024 distinct vertices.");
     }

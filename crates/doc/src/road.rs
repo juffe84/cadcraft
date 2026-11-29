@@ -90,6 +90,17 @@ pub struct Design {
     pub layers: Vec<ConstructionLayer>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub references: Vec<ReferenceLine>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub combination: Option<SurfaceCombination>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub skip_invalid_lines: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SurfaceCombination {
+    pub base: String,
+    pub inset: String,
+    pub name: String,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -97,8 +108,33 @@ pub struct Design {
 pub struct ReferenceLine {
     pub number: u32,
     pub handle: String,
+    #[serde(default, skip_serializing_if = "ReferenceMode::is_auto")]
+    pub mode: ReferenceMode,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pipe: Option<Pipe>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ReferenceMode {
+    #[default]
+    Auto,
+    Plan,
+    Elevation,
+}
+
+impl ReferenceMode {
+    fn is_auto(&self) -> bool {
+        *self == Self::Auto
+    }
+
+    pub fn from_points(points: &[cadcraft_geom::Vec3]) -> Self {
+        if points.iter().all(|point| point.z.abs() <= 1e-9) { Self::Plan } else { Self::Elevation }
+    }
+}
+
+pub fn is_reference_entity(entity: &crate::Entity) -> bool {
+    matches!(entity.kind, crate::EntityKind::Line(_) | crate::EntityKind::LwPolyline(_) | crate::EntityKind::Polyline3d(_))
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -156,13 +192,105 @@ pub struct SectionRule {
     pub height: f64,
     #[serde(default)]
     pub crossfall: [f64; 2],
+    /// Limit the crossfall while keeping the instruction's geometry for its full station range.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub crossfall_stations: Option<[f64; 2]>,
+    /// Override the crossfall of a separately defined line.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub crossfall_only: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub edges: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub edge_reference: Option<u32>,
+    /// Maximum horizontal distance from the source on the selected side.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_width: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub end_width: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub extension: Option<SectionExtension>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub connection: Option<SectionConnection>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub construction: Option<SectionConstruction>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub offset_mode: Option<SectionOffsetMode>,
     /// Available to other instructions, omitted from surface triangles and output strings.
     #[serde(default, skip_serializing_if = "is_false")]
     pub helper: bool,
+}
+
+/// A second endpoint made together with the first point of the instruction.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SectionConnection {
+    pub number: u32,
+    pub from: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from_layer: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from_reference: Option<ReferencePoint>,
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum SectionOffsetMode {
+    Slope,
+    Height,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "camelCase", rename_all_fields = "camelCase")]
+pub enum SectionConstruction {
+    SlopeToHeight {
+        grade: f64,
+        height: f64,
+        side: ExtensionSide,
+    },
+    IntersectSlopes {
+        other: u32,
+        #[serde(default)]
+        other_layer: Option<String>,
+        #[serde(default)]
+        other_reference: Option<ReferencePoint>,
+        first_grade: f64,
+        second_grade: f64,
+    },
+    CatchSlope {
+        target_layer: String,
+        side: ExtensionSide,
+        #[serde(default)]
+        cut: Option<f64>,
+        #[serde(default)]
+        fill: Option<f64>,
+        #[serde(default)]
+        ditch: Option<SectionDitch>,
+    },
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+pub struct SectionDitch {
+    pub number: u32,
+    pub width: f64,
+}
+
+impl SectionRule {
+    pub fn elevation_references(&self) -> impl Iterator<Item = (u32, ReferencePoint)> {
+        let first = self.from_reference.map(|part| (self.from, part));
+        let second = self.connection.as_ref().and_then(|end| end.from_reference.map(|part| (end.from, part)));
+        let third = match &self.construction {
+            Some(SectionConstruction::IntersectSlopes { other, other_reference: Some(part), .. }) => Some((*other, *part)),
+            _ => None,
+        };
+        [first, second, third].into_iter().flatten()
+    }
+
+    pub fn extra_output(&self) -> Option<u32> {
+        self.connection.as_ref().map(|end| end.number).or(match &self.construction {
+            Some(SectionConstruction::CatchSlope { ditch: Some(ditch), .. }) => Some(ditch.number),
+            _ => None,
+        })
+    }
 }
 
 fn is_false(value: &bool) -> bool {
@@ -183,7 +311,19 @@ pub struct SectionExtension {
     pub target: Option<[u32; 2]>,
     /// An earlier surface name, or the current surface when absent.
     pub target_layer: Option<String>,
+    /// Further segments to try in order when the primary segment cannot be reached.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub alternative_targets: Vec<SectionExtensionTarget>,
     /// Search the whole named layer in this direction instead of targeting a pair of points.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target_side: Option<ExtensionSide>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SectionExtensionTarget {
+    pub points: [u32; 2],
+    /// An earlier surface name, or the current surface when absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub layer: Option<String>,
 }

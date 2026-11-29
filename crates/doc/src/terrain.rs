@@ -4,7 +4,16 @@ use cadcraft_geom::{Arc as CurveArc, Mat4, Polyline, Vec2, Vec3};
 use crate::{Arc, Drawing, Entity, EntityKind, Handle};
 
 pub const SOURCE_PREFIX: &str = "CADCraft TIN sources ";
+pub const JUNCTION_SURFACE_PREFIX: &str = "CADCraft junction TIN ";
+pub const JUNCTION_LINES_PREFIX: &str = "CADCraft junction seams ";
+pub const JUNCTION_GUIDES_PREFIX: &str = "CADCraft junction guides ";
+pub const JUNCTION_GUIDE_APP: &str = "CADCRAFT_JUNCTION_GUIDE";
 pub const CHORD_TOLERANCE: f64 = 0.01;
+
+pub fn junction_guide_label(entity: &Entity) -> Option<String> {
+    let data = crate::road::metadata(&entity.common, JUNCTION_GUIDE_APP)?;
+    Some(data.split_once(' ')?.1.to_owned())
+}
 
 pub fn group_members<'a>(drawing: &'a Drawing, description: &str) -> &'a [Handle] {
     drawing.groups.iter().find(|g| g.description == description).map_or(&[], |g| g.members.as_slice())

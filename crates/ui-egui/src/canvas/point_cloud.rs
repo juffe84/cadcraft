@@ -819,6 +819,7 @@ pub(super) fn orbit(app: &mut CadApp, ui: &mut egui::Ui) {
     let source_pick = super::terrain_source::orbit(app, &response, &frame, model.as_ref(), shown, dragging, &painter);
     super::orbit_draft::draw(app, &painter, &frame, &response, model.as_ref(), shown, source_pick || dragging || cloud_select);
     crate::road_design::paint_preview(app, &painter, |p| project_source(&frame, p).map(|(pos, _)| pos));
+    crate::junction::paint_preview(app, &painter, |p| project_source(&frame, p).map(|(pos, _)| pos));
     crate::surface_editor::paint_sources(app, &painter, |p| project_source(&frame, p).map(|(pos, _)| pos));
     super::cloud_selection::draw(app, &painter, &response, rect);
 }

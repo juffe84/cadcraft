@@ -4,15 +4,18 @@ use std::collections::{BTreeMap, HashSet, VecDeque};
 use cadcraft_doc::{
     Common, Drawing, Entity, EntityKind, Face3d, Group, Handle, Layer, Point, Polyline3d, Space,
     road::{
-        self, ALIGNMENT_GROUP, DESIGN_APP, DESIGN_GROUP, Design, EDIT_APP, LINE_APP, ReferenceLine, STATION_APP, STRING_PREFIX, SURFACE_PREFIX,
-        Stationing, WidthControl,
+        self, ALIGNMENT_GROUP, DESIGN_APP, DESIGN_GROUP, Design, EDIT_APP, LINE_APP, ReferenceLine, ReferenceMode, STATION_APP, STRING_PREFIX,
+        SURFACE_PREFIX, Stationing, WidthControl,
     },
 };
 use cadcraft_geom::{
     Vec2, Vec3,
     terrain::{
         Triangle,
-        road::{Extension, ExtensionDirection, ExtensionTarget, ReferenceInput, RoadSections, Rule, Sampler, Template, Width},
+        road::{
+            Connection, Construction, Extension, ExtensionDirection, ExtensionSegment, ExtensionTarget, ReferenceInput, RoadSections, Rule, Sampler,
+            Template, Width,
+        },
     },
 };
 use serde_json::{Value, json};
@@ -29,10 +32,10 @@ const MAX_FACES: usize = 400_000;
 
 mod instructions;
 
-pub(super) fn specs() -> [CommandSpec; 9] {
+pub(super) fn specs() -> [CommandSpec; 10] {
     [
         CommandSpec::new(BUILD, "Build Road Surfaces", build).enabled(super::model_space)
-            .params("{name, axis: handle, range: [from,to], interval, centerlineNumber?, left:{width,edges?}, right:{width,edges?}, crossfall:[{station,left,right}], top?:{inherit,rules?}, layers?:[{name,thickness,template?}], references?:[{number,handle,pipe?:{diameter,level: invert or crown}}]}. Set fromReference to line, leftEdge, rightEdge, crown or invert to use reference number from. An extension takes through or grade (%) and target:[first,last] with targetLayer?, or grade with targetLayer and targetSide (left or right). Set helper:true to leave a point out of the surface."),
+            .params("{name, axis: handle, range: [from,to], interval, centerlineNumber?, left:{width,edges?}, right:{width,edges?}, crossfall:[{station,left,right}], top?:{inherit,rules?}, layers?:[{name,thickness,template?}], references?:[{number,handle,mode?: auto, plan or elevation,pipe?:{diameter,level: invert or crown}}]}. Set edgeReference to a reference number to take only its horizontal offset. maxWidth optionally limits that distance and supplies the width when the reference is out of reach, with a negative offset for left or positive for right. For fixed offsets, endWidth optionally tapers from the signed start offset to a nonnegative end width over the instruction stations. Set fromReference to line, leftEdge, rightEdge, crown or invert to use reference number from. An extension takes through or grade (%) and target:[first,last] with targetLayer?, optional alternativeTargets:[{points:[first,last],layer?:name}] tried in order, or grade with targetLayer and targetSide (left or right). An extension with alternatives stops where all listed segments are outside their active ranges. Set connection:{number,from,fromLayer?,fromReference?} to add a second endpoint to a straight section connection. construction supports slopeToHeight (grade, height, side), intersectSlopes (other, otherLayer?, otherReference?, firstGrade, secondGrade), and catchSlope (targetLayer, side, cut?, fill?, ditch?:{number,width}). Set helper:true to leave a point out of the surface. Set crossfallStations:[from,to] to limit an instruction's crossfall independently of its geometry. A crossfallOnly:true row with number, from:0, crossfall:[start,end] and optional stations overrides the crossfall of a defined line."),
         CommandSpec::new("tin.road.list", "List Road Designs", list).enabled(super::model_space).noundo(),
         CommandSpec::new("tin.road.get", "Read Road Design", get).enabled(super::model_space).noundo().params("{name: road design group}"),
         CommandSpec::new("tin.road.section", "Road Cross Section", preview).enabled(super::model_space).noundo()
@@ -42,11 +45,23 @@ pub(super) fn specs() -> [CommandSpec; 9] {
         CommandSpec::new("tin.road.editable", "Create Editable Road Surface", editable).enabled(super::model_space)
             .params("{surface: road surface name, name?: name for the linked copy, hideOriginal?: bool}"),
         CommandSpec::new("tin.road.axis", "Read Road Centerline", inspect_axis).enabled(super::model_space).noundo().params("{handle?} → {axes:[{name,handle,range}]}"),
+        CommandSpec::new("tin.road.station", "Locate Road Station", locate_station).enabled(super::model_space).noundo()
+            .params("{axis: centerline handle, point: [x,y]} → {station}"),
         CommandSpec::new("tin.road.instructions.save", "Save Road Instructions", instructions::save).enabled(super::model_space).noundo()
             .params("{path: JSON file to write, design: road design parameters}"),
         CommandSpec::new("tin.road.instructions.load", "Load Road Instructions", instructions::load).enabled(super::model_space).noundo()
             .params("{path: JSON file to read} → road design parameters for the current drawing"),
     ]
+}
+
+fn locate_station(session: &mut Session, params: &Value) -> Result<Value> {
+    let command = "tin.road.station";
+    let handle = params["axis"].as_str().ok_or_else(|| bad(command, "Choose a road centerline."))?;
+    let [x, y]: [f64; 2] = serde_json::from_value(params["point"].clone()).map_err(|_| bad(command, "Enter a drawing XY point."))?;
+    let (axis, _) = axis_geometry(entity(session.doc()?, handle)?)?;
+    let station = cadcraft_geom::terrain::road::nearest_station(&axis, Vec2::new(x, y))
+        .ok_or_else(|| bad(command, "Could not locate a station on the centerline."))?;
+    Ok(json!({"station":station}))
 }
 
 fn reject(message: impl Into<String>) -> crate::EngineError {
@@ -173,9 +188,61 @@ fn width<'a>(source: &WidthControl, edges: &'a [[Vec2; 2]]) -> Width<'a> {
 }
 
 fn build(session: &mut Session, params: &Value) -> Result<Value> {
-    let mut design: Design = serde_json::from_value(params.clone()).map_err(|e| reject(format!("Invalid road design parameters: {e}")))?;
+    let design = serde_json::from_value(params.clone()).map_err(|e| reject(format!("Invalid road design parameters: {e}")))?;
+    let (drawing, report) = road_drawing(session.doc()?, design, true)?;
+    *session.doc_mut()? = drawing;
+    Ok(report)
+}
+
+pub(crate) fn export_drawing(doc: &Drawing, params: &Value) -> Result<(Drawing, Value)> {
+    let mut design: Design = serde_json::from_value(params.clone()).map_err(|error| reject(error.to_string()))?;
+    design.skip_invalid_lines = true;
+    road_drawing(doc, design, false)
+}
+
+fn mesh_layers(sampler: &Sampler<'_>, design: &Design, preview: bool) -> Result<Vec<(String, cadcraft_geom::terrain::road::Mesh)>> {
+    let meshes = if design.skip_invalid_lines || (preview && design.combination.is_some()) {
+        sampler.partial_mesh(MAX_POINTS, MAX_FACES)
+    } else if preview {
+        sampler.preview_mesh(MAX_POINTS, MAX_FACES)
+    } else {
+        sampler.mesh(MAX_POINTS, MAX_FACES)
+    }
+    .map_err(reject)?;
+    let mut layers: Vec<_> =
+        std::iter::once("Top").chain(design.layers.iter().map(|layer| layer.name.as_str())).map(str::to_owned).zip(meshes).collect();
+    if let Some(combination) = &design.combination {
+        let get = |name: &str| layers.iter().position(|(layer, _)| layer.eq_ignore_ascii_case(name));
+        let base_index = get(&combination.base).ok_or_else(|| reject("The base layer for the combination is missing."))?;
+        let inset_index = get(&combination.inset).ok_or_else(|| reject("The inset layer for the combination is missing."))?;
+        let base = &layers[base_index].1;
+        let inset = &layers[inset_index].1;
+        if preview && (base.triangles.is_empty() || inset.triangles.is_empty()) {
+            return Ok(layers);
+        }
+        let (triangles, discontinuous) = if inset.triangles.is_empty() {
+            (base.triangles.clone(), true)
+        } else {
+            let tapered;
+            let inset_faces = if inset.omitted.is_empty() {
+                &inset.triangles
+            } else {
+                tapered = sampler.combination_inset(base_index, inset_index, MAX_POINTS, MAX_FACES).map_err(reject)?;
+                &tapered.triangles
+            };
+            cadcraft_geom::terrain::lower_surface(&base.triangles, inset_faces, MAX_FACES).map_err(reject)?
+        };
+        if triangles.len() + layers.iter().map(|(_, mesh)| mesh.triangles.len()).sum::<usize>() > MAX_FACES {
+            return Err(reject("The road exceeds the triangle limit after combining its surfaces."));
+        }
+        let incomplete = base.incomplete || inset.incomplete || discontinuous;
+        layers.push((combination.name.clone(), cadcraft_geom::terrain::road::Mesh { triangles, incomplete, ..Default::default() }));
+    }
+    Ok(layers)
+}
+
+fn road_drawing(doc: &Drawing, mut design: Design, persist: bool) -> Result<(Drawing, Value)> {
     design.name = design.name.trim().into();
-    let doc = session.doc()?;
     if !road::valid_name(&design.name) || design.layers.len() > road::MAX_LAYERS || design.crossfall.len() > 512 {
         return Err(reject("Enter a valid road name, up to 12 layers and up to 512 crossfall rows."));
     }
@@ -183,12 +250,12 @@ fn build(session: &mut Session, params: &Value) -> Result<Value> {
 
     let stored = serde_json::to_string(&design).map_err(|e| reject(e.to_string()))?;
     let mut marker_common = Common { layer: CONFIG_LAYER.into(), ..Common::default() };
-    if !road::store_metadata(&mut marker_common, DESIGN_APP, &stored) {
+    if persist && !road::store_metadata(&mut marker_common, DESIGN_APP, &stored) {
         return Err(reject("The road parameters exceed the drawing's metadata limit."));
     }
-    let (origin, meshes) = with_sampler(doc, &design, |sampler, origin| Ok((origin, sampler.mesh(MAX_POINTS, MAX_FACES).map_err(reject)?)))?;
+    let (origin, meshes) = with_sampler(doc, &design, |sampler, origin| Ok((origin, mesh_layers(sampler, &design, false)?)))?;
 
-    let group = doc.groups.iter().find(|g| g.name.eq_ignore_ascii_case(&design.name));
+    let group = doc.groups.iter().find(|g| persist && g.name.eq_ignore_ascii_case(&design.name));
     let existing = match group {
         Some(g) if g.description == DESIGN_GROUP => {
             Some(*g.members.first().filter(|&&h| doc.model.get(h).is_some()).ok_or_else(|| reject("The road's parameter record was deleted."))?)
@@ -200,7 +267,11 @@ fn build(session: &mut Session, params: &Value) -> Result<Value> {
     let old_strings = existing.map(|handle| format!("{STRING_PREFIX}{}", handle.hex()));
     let mut outputs = Vec::new();
     let mut output_names = HashSet::new();
-    for (level, mesh) in std::iter::once("Top").chain(design.layers.iter().map(|l| l.name.as_str())).zip(meshes) {
+    let mut warnings = Vec::new();
+    for (level, mesh) in meshes {
+        if mesh.incomplete {
+            warnings.push(json!({"layer":level,"omitted":mesh.omitted}));
+        }
         if mesh.triangles.is_empty() {
             continue;
         }
@@ -208,7 +279,7 @@ fn build(session: &mut Session, params: &Value) -> Result<Value> {
         let strings = format!("{name} - Lines");
         for (n, owned) in [(&name, &old_description), (&strings, &old_strings)] {
             if !output_names.insert(n.to_ascii_lowercase())
-                || doc.groups.iter().any(|g| g.name.eq_ignore_ascii_case(n) && Some(g.description.as_str()) != owned.as_deref())
+                || doc.groups.iter().any(|g| persist && g.name.eq_ignore_ascii_case(n) && Some(g.description.as_str()) != owned.as_deref())
             {
                 return Err(reject(format!("A different group already uses the name {n}.")));
             }
@@ -216,8 +287,11 @@ fn build(session: &mut Session, params: &Value) -> Result<Value> {
         outputs.push((name, strings, mesh));
     }
     let first_count = outputs.first().map_or(0, |(_, _, mesh)| mesh.triangles.len());
+    if first_count == 0 {
+        return Err(reject("The road has no valid triangles to output."));
+    }
 
-    let mut next = doc.clone();
+    let mut next = if persist { doc.clone() } else { Drawing { header: doc.header.clone(), ..Drawing::default() } };
     road::register(&mut next, DESIGN_APP);
     road::register(&mut next, LINE_APP);
     if next.layer(CONFIG_LAYER).is_none() {
@@ -240,14 +314,15 @@ fn build(session: &mut Session, params: &Value) -> Result<Value> {
             !(g.description == DESIGN_GROUP && g.name.eq_ignore_ascii_case(&design.name))
         }
     });
-    next.groups.push(Group { name: design.name, description: DESIGN_GROUP.into(), selectable: false, members: vec![marker] });
+    next.groups.push(Group { name: design.name.clone(), description: DESIGN_GROUP.into(), selectable: false, members: vec![marker] });
     let mut surfaces = Vec::new();
     let mut counts = Vec::new();
     for (index, (name, strings, mesh)) in outputs.into_iter().enumerate() {
         let layer = format!("ROAD - {name}");
         if next.layer(&layer).is_none() {
             let colors = [7, 4, 2, 3, 6];
-            next.layers.push(Layer { color: cadcraft_doc::color::Color::Index(colors[index % colors.len()]), on: index == 0, ..Layer::new(&layer) });
+            let visible = design.combination.as_ref().map_or(index == 0, |combination| name == format!("{} - {}", design.name, combination.name));
+            next.layers.push(Layer { color: cadcraft_doc::color::Color::Index(colors[index % colors.len()]), on: visible, ..Layer::new(&layer) });
         }
         counts.push(mesh.triangles.len());
         let faces = mesh.triangles.into_iter().map(|[a, b, c]| (None, EntityKind::Face3d(Face3d { corners: [a, b, c, c], hidden_edges: 0 })));
@@ -264,10 +339,18 @@ fn build(session: &mut Session, params: &Value) -> Result<Value> {
         }
     }
 
-    *session.doc_mut()? = next;
-    Ok(
-        json!({"surfaces":surfaces, "trianglesPerSurface":first_count, "triangleCounts":counts, "message":format!("Built {} road surfaces.", surfaces.len())}),
-    )
+    let message = if warnings.is_empty() {
+        format!("Built {} road surfaces.", surfaces.len())
+    } else {
+        format!("Built {} road surfaces with omissions. See warnings for affected layers and station ranges.", surfaces.len())
+    };
+    Ok((
+        next,
+        json!({
+            "surfaces":surfaces, "trianglesPerSurface":first_count, "triangleCounts":counts, "warnings":warnings,
+        "message":message
+        }),
+    ))
 }
 
 fn validate_templates(design: &mut Design) -> Result<()> {
@@ -285,6 +368,19 @@ fn validate_templates(design: &mut Design) -> Result<()> {
             return Err(reject("Use a unique layer name and a positive thickness for layers that copy the section above."));
         }
     }
+    if let Some(combination) = &mut design.combination {
+        combination.name = combination.name.trim().into();
+        let base = combination.base.to_ascii_lowercase();
+        let inset = combination.inset.to_ascii_lowercase();
+        if base == inset
+            || !names.contains(&base)
+            || !names.contains(&inset)
+            || !road::valid_name(&combination.name)
+            || names.contains(&combination.name.to_ascii_lowercase())
+        {
+            return Err(reject("Choose two different road layers and a unique combined surface name."));
+        }
+    }
     Ok(())
 }
 
@@ -294,8 +390,8 @@ fn reference_paths(doc: &Drawing, references: &[ReferenceLine]) -> Result<Vec<Ve
         .iter()
         .map(|reference| {
             let entity = entity(doc, &reference.handle)?;
-            if !matches!(entity.kind, EntityKind::Line(_) | EntityKind::Polyline3d(_)) {
-                return Err(reject(format!("Reference {} must be a line or 3D polyline.", reference.number)));
+            if !road::is_reference_entity(entity) {
+                return Err(reject(format!("Reference {} must be a line or polyline.", reference.number)));
             }
             let points = cadcraft_doc::terrain::source_vertices(entity, remaining).map_err(reject)?;
             remaining -= points.len();
@@ -313,13 +409,28 @@ fn with_sampler<T>(doc: &Drawing, design: &Design, run: impl FnOnce(&Sampler<'_>
     let settings: Vec<_> = std::iter::once(("Top", 0.0, &design.top))
         .chain(design.layers.iter().map(|layer| (layer.name.as_str(), layer.thickness, &layer.template)))
         .collect();
-    let targets =
-        settings.iter().flat_map(|(_, _, layer)| &layer.rules).map(|rule| edges(doc, &rule.edges, source.handle)).collect::<Result<Vec<_>>>()?;
-    let mut targets = targets.iter();
+    let rules = || settings.iter().flat_map(|(_, _, layer)| &layer.rules);
+    let elevation_sources: HashSet<_> = rules().flat_map(|rule| rule.elevation_references().map(|(number, _)| number)).collect();
+    if design.references.iter().any(|reference| {
+        Handle::parse_hex(&reference.handle) == Some(source.handle) && rules().any(|rule| rule.edge_reference == Some(reference.number))
+    }) {
+        return Err(reject("The road centerline cannot also be a width boundary."));
+    }
+    let selected_edges = rules().map(|rule| edges(doc, &rule.edges, source.handle)).collect::<Result<Vec<_>>>()?;
+    let mut selected_edges = selected_edges.iter();
     let mut templates = Vec::new();
     for &(name, thickness, layer) in &settings {
         let mut rules = Vec::new();
         for rule in &layer.rules {
+            match rule.offset_mode {
+                Some(road::SectionOffsetMode::Slope) if rule.height != 0.0 => {
+                    return Err(reject(format!("Use an offset and height instruction to set the height difference for line {}.", rule.number)));
+                }
+                Some(road::SectionOffsetMode::Height) if rule.crossfall != [0.0; 2] || rule.crossfall_stations.is_some() => {
+                    return Err(reject(format!("Use an offset and slope instruction to set a crossfall for line {}.", rule.number)));
+                }
+                _ => {}
+            }
             let resolve_layer = |layer_name: Option<&str>| {
                 layer_name
                     .map(|name| {
@@ -341,11 +452,55 @@ fn with_sampler<T>(doc: &Drawing, design: &Design, run: impl FnOnce(&Sampler<'_>
                         _ => return Err(reject("An extension needs either a grade or a second source point.")),
                     };
                     let target = match (extension.target, target_layer, extension.target_side) {
-                        (Some(points), layer, None) => ExtensionTarget::Segment { points, layer },
-                        (None, Some(index), Some(side)) => ExtensionTarget::Layer { index, side },
+                        (Some(points), layer, None) => {
+                            let mut targets = vec![ExtensionSegment { points, layer }];
+                            for alternative in &extension.alternative_targets {
+                                targets.push(ExtensionSegment { points: alternative.points, layer: resolve_layer(alternative.layer.as_deref())? });
+                            }
+                            ExtensionTarget::Segments(targets)
+                        }
+                        (None, Some(index), Some(side)) if extension.alternative_targets.is_empty() => ExtensionTarget::Layer { index, side },
                         _ => return Err(reject("Choose either two target points or a target layer and side.")),
                     };
                     Ok(Extension { direction, target })
+                })
+                .transpose()?;
+            let connection = rule
+                .connection
+                .as_ref()
+                .map(|end| -> Result<Connection> {
+                    Ok(Connection {
+                        number: end.number,
+                        from: end.from,
+                        from_layer: resolve_layer(end.from_layer.as_deref())?,
+                        from_reference: end.from_reference,
+                    })
+                })
+                .transpose()?;
+            let construction = rule
+                .construction
+                .as_ref()
+                .map(|shape| -> Result<Construction> {
+                    use road::SectionConstruction::*;
+                    Ok(match shape {
+                        SlopeToHeight { grade, height, side } => Construction::SlopeToHeight { grade: *grade, height: *height, side: *side },
+                        IntersectSlopes { other, other_layer, other_reference, first_grade, second_grade } => Construction::IntersectSlopes {
+                            other: Connection {
+                                number: 0,
+                                from: *other,
+                                from_layer: resolve_layer(other_layer.as_deref())?,
+                                from_reference: *other_reference,
+                            },
+                            grades: [*first_grade, *second_grade],
+                        },
+                        CatchSlope { target_layer, side, cut, fill, ditch } => Construction::CatchSlope {
+                            layer: resolve_layer(Some(target_layer))?.ok_or_else(|| reject("Choose an earlier target layer."))?,
+                            side: *side,
+                            cut: *cut,
+                            fill: *fill,
+                            ditch: ditch.map(|ditch| (ditch.number, ditch.width)),
+                        },
+                    })
                 })
                 .transpose()?;
             rules.push(Rule {
@@ -357,8 +512,15 @@ fn with_sampler<T>(doc: &Drawing, design: &Design, run: impl FnOnce(&Sampler<'_>
                 offset: rule.offset,
                 height: rule.height,
                 crossfall: rule.crossfall,
-                edges: targets.next().filter(|_| !rule.edges.is_empty()).map(Vec::as_slice),
+                crossfall_stations: rule.crossfall_stations,
+                crossfall_only: rule.crossfall_only,
+                edges: selected_edges.next().filter(|_| !rule.edges.is_empty()).map(Vec::as_slice),
+                edge_reference: rule.edge_reference,
+                max_width: rule.max_width,
+                end_width: rule.end_width,
                 extension,
+                connection,
+                construction,
                 helper: rule.helper,
             });
         }
@@ -376,7 +538,17 @@ fn with_sampler<T>(doc: &Drawing, design: &Design, run: impl FnOnce(&Sampler<'_>
         templates,
         design.centerline_number,
         sampled_alignment,
-        design.references.iter().zip(&paths).map(|(reference, points)| ReferenceInput { number: reference.number, points, pipe: reference.pipe }),
+        design.references.iter().zip(&paths).map(|(reference, points)| ReferenceInput {
+            number: reference.number,
+            points,
+            plan_only: match reference.mode {
+                ReferenceMode::Auto if reference.pipe.is_some() || elevation_sources.contains(&reference.number) => false,
+                ReferenceMode::Auto => ReferenceMode::from_points(points) == ReferenceMode::Plan,
+                ReferenceMode::Plan => true,
+                ReferenceMode::Elevation => false,
+            },
+            pipe: reference.pipe,
+        }),
     )
     .map_err(reject)?;
     run(&sampler, axis[0].1)
@@ -402,11 +574,9 @@ pub struct RoadPreviewLayer {
 pub fn preview_road_surfaces(doc: &Drawing, mut design: Design) -> Result<Vec<RoadPreviewLayer>> {
     validate_templates(&mut design)?;
     with_sampler(doc, &design, |sampler, _| {
-        let meshes = sampler.preview_mesh(MAX_POINTS, MAX_FACES).map_err(|error| bad("tin.road.preview", error))?;
-        Ok(std::iter::once("Top")
-            .chain(design.layers.iter().map(|layer| layer.name.as_str()))
-            .zip(meshes)
-            .map(|(name, mesh)| RoadPreviewLayer { name: name.into(), triangles: mesh.triangles, incomplete: mesh.incomplete })
+        Ok(mesh_layers(sampler, &design, true)?
+            .into_iter()
+            .map(|(name, mesh)| RoadPreviewLayer { name, triangles: mesh.triangles, incomplete: mesh.incomplete })
             .collect())
     })
 }
@@ -483,26 +653,6 @@ fn editable(session: &mut Session, params: &Value) -> Result<Value> {
     if group.members.is_empty() || group.members.len() > MAX_FACES {
         return Err(reject("The road surface is empty or exceeds the triangle limit."));
     }
-    let strings = format!("{} - Lines", group.name);
-    let source = doc
-        .groups
-        .iter()
-        .find(|g| g.name == strings && g.description == format!("{STRING_PREFIX}{id}"))
-        .ok_or_else(|| reject("Rebuild the road to create its numbered source lines."))?;
-    let shapes = source
-        .members
-        .iter()
-        .map(|&handle| {
-            let line = doc
-                .model
-                .get(handle)
-                .filter(|e| matches!(e.kind, EntityKind::Polyline3d(_)))
-                .ok_or_else(|| reject("A numbered road line is missing. Rebuild the road first."))?;
-            let mut common = Common { xdata: line.common.xdata.clone(), ..Common::default() };
-            road::store_metadata(&mut common, EDIT_APP, &origin);
-            Ok((common, line.kind.clone()))
-        })
-        .collect::<Result<Vec<_>>>()?;
     let triangles = group
         .members
         .iter()
@@ -510,6 +660,55 @@ fn editable(session: &mut Session, params: &Value) -> Result<Value> {
             doc.model.get(handle).and_then(|e| super::triangle(&e.kind)).ok_or_else(|| reject("A road face is missing. Rebuild the road first."))
         })
         .collect::<Result<Vec<_>>>()?;
+    let combined = doc
+        .groups
+        .iter()
+        .filter(|design| design.description == DESIGN_GROUP)
+        .find_map(|design| {
+            let marker = *design.members.first()?;
+            (marker.hex() == id).then_some((design, marker))
+        })
+        .and_then(|(design, marker)| {
+            let data = road::metadata(&doc.model.get(marker)?.common, DESIGN_APP)?;
+            let combination = serde_json::from_str::<Design>(&data).ok()?.combination?;
+            Some(group.name.eq_ignore_ascii_case(&format!("{} - {}", design.name, combination.name)))
+        })
+        .unwrap_or(false);
+    let shapes = if combined {
+        // The overlay introduces vertices which do not belong to either set of numbered lines.
+        let mut points = std::collections::BTreeMap::<_, Vec3>::new();
+        for &vertex in triangles.iter().flatten() {
+            let key = super::linked::xy_key(vertex.xy());
+            points.entry(key).and_modify(|point| point.z = point.z.min(vertex.z)).or_insert(vertex);
+        }
+        if points.len() > super::MAX_VERTICES {
+            return Err(reject("The combined surface exceeds the Surface Editor limit of 50,000 source points."));
+        }
+        let mut common = Common::default();
+        road::store_metadata(&mut common, EDIT_APP, &origin);
+        points.into_values().map(|p| (common.clone(), EntityKind::Point(Point { p, angle: 0.0 }))).collect()
+    } else {
+        let strings = format!("{} - Lines", group.name);
+        let source = doc
+            .groups
+            .iter()
+            .find(|g| g.name == strings && g.description == format!("{STRING_PREFIX}{id}") && !g.members.is_empty())
+            .ok_or_else(|| reject("Rebuild the road to create its numbered source lines."))?;
+        source
+            .members
+            .iter()
+            .map(|&handle| {
+                let line = doc
+                    .model
+                    .get(handle)
+                    .filter(|e| matches!(e.kind, EntityKind::Polyline3d(_)))
+                    .ok_or_else(|| reject("A numbered road line is missing. Rebuild the road first."))?;
+                let mut common = Common { xdata: line.common.xdata.clone(), ..Common::default() };
+                road::store_metadata(&mut common, EDIT_APP, &origin);
+                Ok((common, line.kind.clone()))
+            })
+            .collect::<Result<Vec<_>>>()?
+    };
     let before = session.state()?.doc.clone();
     let result = (|| {
         road::register(session.doc_mut()?, EDIT_APP);
@@ -532,6 +731,190 @@ fn editable(session: &mut Session, params: &Value) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_explicit_edge_handoff_and_taper_use_the_exact_station_boundary() {
+        let mut session = Session::default();
+        let axis = session.execute("3dpoly", &json!({"points":[[0,0,10],[100,0,10]]})).unwrap();
+        let guide = session.execute("pline", &json!({"vertices":[[0,2.5],[100,2.5]]})).unwrap();
+        let design = json!({
+            "name":"Transition","axis":axis["handle"],"range":[0,100],"interval":7,"centerlineNumber":1,
+            "left":{"width":0},"right":{"width":0},"crossfall":[],
+            "references":[{"number":4,"handle":guide["handle"]}],
+            "top":{"inherit":false,"rules":[
+                {"number":2,"from":1,"edgeReference":4,"stations":[0,30.125],"crossfall":[-3,-3]},
+                {"number":2,"from":1,"offset":-2.5,"endWidth":2.25,"stations":[30.125,60.125],"crossfall":[-3,-3]}
+            ]}
+        });
+        for (station, width) in [(20.0, 2.5), (30.125, 2.5), (45.125, 2.375), (60.125, 2.25)] {
+            let section = session.execute("tin.road.section", &json!({"design":design,"station":station})).unwrap();
+            let edge = section["layers"][0]["nodes"].as_array().unwrap().iter().find(|node| node["number"] == 2).unwrap();
+            assert!((edge["offset"].as_f64().unwrap() + width).abs() < 1e-8);
+            assert!((edge["elevation"].as_f64().unwrap() - (10.0 - 0.03 * width)).abs() < 1e-8);
+        }
+        session.execute(BUILD, &design).unwrap();
+        let doc = session.doc().unwrap();
+        let strings = doc.groups.iter().find(|group| group.name == "Transition - Top - Lines").unwrap();
+        let edge =
+            strings.members.iter().filter_map(|&handle| doc.model.get(handle)).find(|entity| road::line_number(&entity.common) == Some(2)).unwrap();
+        let EntityKind::Polyline3d(edge) = &edge.kind else { panic!("Expected the modeled road edge") };
+        assert!(edge.points.iter().any(|p| (p.x - 30.125).abs() < 1e-8));
+        let last = edge.points.last().unwrap();
+        assert!((last.x - 60.125).abs() < 1e-8 && (last.y - 2.25).abs() < 1e-8);
+        let saved = session.execute("tin.road.get", &json!({"name":"Transition"})).unwrap();
+        assert_eq!(saved["top"]["rules"][1]["endWidth"], 2.25);
+    }
+
+    #[test]
+    fn maximum_width_uses_the_first_crossing_ahead_of_the_source_and_continues_past_the_reference() {
+        let mut session = Session::default();
+        let axis = session.execute("3dpoly", &json!({"points":[[0,0,10],[100,0,10]]})).unwrap();
+        let curved = session.execute("pline", &json!({"vertices":[[100,-1],[-1,-1],[-1,-3],[25,-3],[40,-9],[65,-15]]})).unwrap();
+        let mut design = json!({
+            "name":"Width","axis":axis["handle"],"range":[0,100],"interval":2,"centerlineNumber":1,
+            "left":{"width":0},"right":{"width":0},"crossfall":[],
+            "references":[{"number":4,"handle":curved["handle"]}],
+            "top":{"inherit":false,"rules":[
+                {"number":2,"from":1,"offset":2},
+                {"number":3,"from":2,"edgeReference":4,"offset":1,"maxWidth":5,"crossfall":[-3,-3]}
+            ]}
+        });
+        for station in [10, 40, 80] {
+            let section = session.execute("tin.road.section", &json!({"design":design,"station":station})).unwrap();
+            let nodes = section["layers"][0]["nodes"].as_array().unwrap();
+            let node = |number| nodes.iter().find(|node| node["number"] == number).unwrap();
+            let source = node(2);
+            let target = node(3);
+            let width = target["offset"].as_f64().unwrap() - source["offset"].as_f64().unwrap();
+            if station == 10 {
+                assert!(width > 0.0 && width < 5.0);
+                assert!((width - 1.0).abs() < 1e-8);
+            } else {
+                assert!((width - 5.0).abs() < 1e-8);
+            }
+            assert!((target["elevation"].as_f64().unwrap() - (10.0 - 0.03 * width)).abs() < 1e-8);
+        }
+        session.execute(BUILD, &design).unwrap();
+        let saved = session.execute("tin.road.get", &json!({"name":"Width"})).unwrap();
+        assert_eq!(saved["top"]["rules"][1]["maxWidth"], 5.0);
+        design["top"]["rules"][1]["offset"] = json!(0);
+        assert!(session.execute(BUILD, &design).is_err());
+    }
+
+    #[test]
+    fn partial_road_preserves_the_bottom_and_splits_the_failed_line_at_the_gap() {
+        let mut session = Session::default();
+        let axis = session.execute("3dpoly", &json!({"points":[[0,0,10],[10,0,10]]})).unwrap();
+        let guide = session.execute("3dpoly", &json!({"points":[[0,0,8.5],[5,0,11],[10,0,8.5]]})).unwrap();
+        let mut design = json!({
+            "name":"Road","axis":axis["handle"],"range":[0,10],"interval":1,"centerlineNumber":1,
+            "left":{"width":0},"right":{"width":0},"crossfall":[],
+            "top":{"inherit":false,"rules":[{"number":2,"from":1,"offset":-4},{"number":3,"from":1,"offset":4}]},
+            "layers":[{"name":"Trench","thickness":0,"template":{"inherit":false,"rules":[
+                {"number":5,"from":1,"fromLayer":"Top","offset":-1,"height":-1},
+                {"number":6,"from":4,"fromReference":"line","offset":1,"height":-0.5},
+                {"number":7,"from":5,"extension":{"grade":500,"targetLayer":"Top","targetSide":"left"}},
+                {"number":8,"from":6,"extension":{"grade":500,"targetLayer":"Top","targetSide":"right"}}
+            ]}}],
+            "references":[{"number":4,"handle":guide["handle"]}]
+        });
+        assert!(session.execute(BUILD, &design).is_err());
+        design["combination"] = json!({"name":"Combined","base":"Top","inset":"Trench"});
+        let revision = session.state().unwrap().revision;
+        let (output, report) = export_drawing(session.doc().unwrap(), &design).unwrap();
+        assert_eq!(session.state().unwrap().revision, revision);
+        let warnings = report["warnings"].as_array().unwrap();
+        assert!(
+            warnings.iter().any(|warning| warning["layer"] == "Trench"
+                && warning["omitted"].as_array().unwrap().iter().any(|omission| omission["lines"] == json!([8])))
+        );
+        let group = output.groups.iter().find(|group| group.name == "Road - Trench - Lines").unwrap();
+        let lines = |number| {
+            group
+                .members
+                .iter()
+                .filter_map(|&handle| {
+                    let entity = output.model.get(handle)?;
+                    let EntityKind::Polyline3d(line) = &entity.kind else { return None };
+                    (road::line_number(&entity.common) == Some(number)).then_some(line)
+                })
+                .collect::<Vec<_>>()
+        };
+        assert!(lines(6).iter().any(|line| line.points.iter().any(|point| point.x == 5.0)));
+        assert_eq!(lines(8).len(), 2);
+        assert!(lines(8).iter().all(|line| line.points.iter().all(|point| point.x != 5.0)));
+        assert!(output.groups.iter().any(|group| group.name == "Road - Combined" && group.is_terrain_surface()));
+        let faces = |doc: &Drawing, name| {
+            let group = doc.groups.iter().find(|group| group.name == name).unwrap();
+            group.members.iter().map(|&handle| super::super::triangle(&doc.model.get(handle).unwrap().kind).unwrap()).collect::<Vec<_>>()
+        };
+        let combined = faces(&output, "Road - Combined");
+        let area = combined.iter().map(|&face| cadcraft_geom::terrain::signed_area2(face).abs() * 0.5).sum::<f64>();
+        assert!((area - 10.0 * 8.0).abs() < 1e-4, "Uncovered part of the base: {area}");
+        let mut heights = std::collections::HashMap::<_, f64>::new();
+        for point in combined.iter().flatten() {
+            if let Some(z) = heights.insert(super::super::linked::xy_key(point.xy()), point.z) {
+                assert!((z - point.z).abs() <= 1e-5, "Open seam at {point:?}: {z}");
+            }
+        }
+        design["skipInvalidLines"] = json!(true);
+        session.execute(BUILD, &design).unwrap();
+        assert_eq!(session.execute("tin.road.get", &json!({"name":"Road"})).unwrap()["combination"], design["combination"]);
+
+        let original = "Road - Combined";
+        let copied = session.execute("tin.road.editable", &json!({"surface":original,"hideOriginal":true})).unwrap();
+        let group = copied["group"].as_str().unwrap();
+        assert_eq!(faces(session.doc().unwrap(), group), combined);
+        let sources = session.execute("tin.source.points", &json!({"group":group})).unwrap();
+        let point = sources["points"].as_array().unwrap().iter().find(|p| p["position"]["z"].as_f64().unwrap() < 10.0).unwrap();
+        let old: Vec3 = serde_json::from_value(point["position"].clone()).unwrap();
+        session.execute("tin.source.elevation", &json!({"group":group,"handle":point["handle"],"vertex":0,"elevation":old.z - 0.25})).unwrap();
+        let edited = faces(session.doc().unwrap(), group);
+        assert_eq!(edited.len(), combined.len());
+        assert!(edited.iter().flatten().any(|p| p.xy() == old.xy() && p.z == old.z - 0.25));
+        assert_eq!(faces(session.doc().unwrap(), original), combined);
+        assert_eq!(session.execute("tin.road.editable", &json!({"surface":original,"hideOriginal":true})).unwrap()["group"], group);
+    }
+
+    #[test]
+    fn crossfall_ranges_change_grade_independently_of_width_in_sections_and_surfaces() {
+        let mut session = Session::default();
+        let axis = session.execute("3dpoly", &json!({"points":[[0,0,10],[150,0,10]]})).unwrap();
+        let design = json!({
+            "name":"Crossfall","axis":axis["handle"],"range":[0,150],"interval":16,"centerlineNumber":1,
+            "left":{"width":0},"right":{"width":0},"crossfall":[],
+            "top":{"inherit":false,"rules":[
+                {"number":2,"from":1,"offset":4,"crossfall":[3,3],"crossfallStations":[0,50]},
+                {"number":2,"crossfallOnly":true,"from":0,"stations":[50,100],"crossfall":[3,-3]}
+            ]}
+        });
+        for (station, grade) in [(20, 3.0), (50, 3.0), (75, 0.0), (90, -1.8), (100, -3.0), (120, 0.0)] {
+            let section = session.execute("tin.road.section", &json!({"design":design,"station":station})).unwrap();
+            let nodes = section["layers"][0]["nodes"].as_array().unwrap();
+            let edge = nodes.iter().find(|node| node["number"] == 2).unwrap();
+            let offset = edge["offset"].as_f64().unwrap();
+            let elevation = edge["elevation"].as_f64().unwrap();
+            assert!((offset - 4.0).abs() < 1e-9);
+            assert!((elevation - 10.0 - offset * grade / 100.0).abs() < 1e-9);
+        }
+        session.execute(BUILD, &design).unwrap();
+        let doc = session.doc().unwrap();
+        let lines = doc.groups.iter().find(|group| group.name == "Crossfall - Top - Lines").unwrap();
+        let points: Vec<_> = lines
+            .members
+            .iter()
+            .filter_map(|&handle| {
+                let entity = doc.model.get(handle)?;
+                let EntityKind::Polyline3d(line) = &entity.kind else { return None };
+                (road::line_number(&entity.common) == Some(2)).then_some(&line.points)
+            })
+            .flatten()
+            .collect();
+        assert!(points.iter().any(|point| point.x == 50.0 && point.z > 10.0));
+        assert!(points.iter().any(|point| point.x == 100.0 && point.z < 10.0));
+        assert!(points.iter().any(|point| point.x > 100.0 && (point.z - 10.0).abs() < 1e-9));
+        assert!(points.iter().all(|point| (point.y.abs() - 4.0).abs() < 1e-9));
+    }
 
     #[test]
     fn trench_section_survives_a_missed_segment_and_whole_layer_follows_the_pipe_across_it() {
@@ -619,6 +1002,203 @@ mod tests {
         assert_eq!(restored["references"][0]["handle"], reference["handle"]);
         assert!(session.doc().unwrap().groups.iter().all(|group| group.description != DESIGN_GROUP));
         assert!(Session::default().execute("tin.road.instructions.load", &json!({"path":path})).is_err());
+    }
+
+    #[test]
+    fn solves_height_slope_intersections_and_cut_fill_with_an_optional_ditch() {
+        let mut s = Session::default();
+        let axis = s.execute("3dpoly", &json!({"points":[[0,0,10],[100,0,10]]})).unwrap();
+        let source = s.execute("line", &json!({"points":[[0,-3,9],[100,-3,11]]})).unwrap();
+        let design = json!({"name":"Typed","axis":axis["handle"],"range":[0,100],"interval":5,"centerlineNumber":1,
+        "left":{"width":0},"right":{"width":0},"crossfall":[],
+        "references":[{"number":4,"handle":source["handles"][0]}],
+        "top":{"inherit":false,"rules":[{"number":2,"from":1,"offset":-20},{"number":3,"from":1,"offset":20}]},
+        "layers":[
+            {"name":"Catch","thickness":0,"template":{"inherit":false,"rules":[
+                {"number":7,"from":4,"fromReference":"line"},
+                {"number":8,"from":7,"construction":{"type":"catchSlope","targetLayer":"Top","side":"right","cut":50,"fill":25,"ditch":{"number":9,"width":1}}}
+            ]}},
+            {"name":"By Height","thickness":0,"template":{"inherit":false,"rules":[
+                {"number":10,"from":1,"fromLayer":"Top"},
+                {"number":11,"from":10,"construction":{"type":"slopeToHeight","grade":-25,"height":-1,"side":"left"}}
+            ]}},
+            {"name":"Intersection","thickness":0,"template":{"inherit":false,"rules":[
+                {"number":12,"from":1,"fromLayer":"Top"},
+                    {"number":13,"from":12,"construction":{"type":"intersectSlopes","other":4,"otherReference":"line","firstGrade":50,"secondGrade":50}}
+            ]}}
+        ]});
+        let section = |s: &mut Session, station| s.execute("tin.road.section", &json!({"design":design,"station":station})).unwrap();
+        let cut = section(&mut s, 25);
+        let fill = section(&mut s, 75);
+        let point = |section: &Value, layer: usize, number| {
+            let point = section["layers"][layer]["nodes"].as_array().unwrap().iter().find(|point| point["number"] == number)?;
+            Some((point["offset"].as_f64()?, point["elevation"].as_f64()?))
+        };
+        assert_eq!(point(&cut, 1, 9), Some((4.0, 9.5)));
+        assert_eq!(point(&fill, 1, 9), None);
+        assert_eq!(point(&cut, 1, 8), Some((5.0, 10.0)));
+        assert_eq!(point(&fill, 1, 8), Some((5.0, 10.0)));
+        assert_eq!(point(&cut, 2, 11), Some((-4.0, 9.0)));
+        let (x, z) = point(&cut, 3, 13).unwrap();
+        assert!((z - (10.0 + x * 0.5)).abs() < 1e-9);
+        assert!((z - (9.5 + (3.0 - x) * 0.5)).abs() < 1e-9);
+        s.execute(BUILD, &design).unwrap();
+    }
+
+    #[test]
+    fn explicit_top_connections_leave_the_axis_and_unconnected_span_out_of_the_tin() {
+        let mut s = Session::default();
+        let axis = s.execute("3dpoly", &json!({"points":[[0,0,10],[100,0,10]]})).unwrap();
+        let mut refs = Vec::new();
+        for (number, x, z) in [(3, -0.0000002, 9.0), (4, -3.0, 11.0), (5, 4.0, 10.5), (6, 6.0, 11.0)] {
+            let line = s.execute("line", &json!({"points":[[0,x,z],[100,x,z]]})).unwrap();
+            refs.push(json!({"number":number,"handle":line["handles"][0]}));
+        }
+        let design = json!({"name":"Two strips","axis":axis["handle"],"range":[0,100],"interval":5,"centerlineNumber":1,
+        "left":{"width":0},"right":{"width":0},"crossfall":[],"references":refs,
+        "top":{"inherit":false,"rules":[
+            {"number":7,"from":3,"fromReference":"line","connection":{"number":8,"from":4,"fromReference":"line"}},
+            {"number":9,"from":5,"fromReference":"line","connection":{"number":10,"from":6,"fromReference":"line"}}
+        ]}});
+        let section = s.execute("tin.road.section", &json!({"design":design,"station":50})).unwrap();
+        let top = &section["layers"][0];
+        assert_eq!(top["connections_only"], true);
+        assert_eq!(top["connections"], json!([[7, 8], [9, 10]]));
+        assert!(top["nodes"].as_array().unwrap().iter().any(|n| n["number"] == 1 && n["helper"] == true));
+        s.execute(BUILD, &design).unwrap();
+        let doc = s.doc().unwrap();
+        let group = doc.groups.iter().find(|g| g.name == "Two strips - Top").unwrap();
+        let mut visited = [false; 2];
+        for handle in &group.members {
+            let EntityKind::Face3d(face) = &doc.model.get(*handle).unwrap().kind else { panic!("expected triangle") };
+            let positive = face.corners[0].y > 0.0;
+            assert!(face.corners.iter().all(|p| if positive { p.y >= 4.0 } else { p.y < 0.0 }));
+            visited[usize::from(positive)] = true;
+        }
+        assert_eq!(visited, [true, true]);
+    }
+
+    #[test]
+    fn connects_two_elevation_references_to_build_a_surface_only_where_both_exist() {
+        let mut s = Session::default();
+        let axis = s.execute("3dpoly", &json!({"points":[[0,0,10],[100,0,10]]})).unwrap();
+        let first = s.execute("line", &json!({"points":[[0,2,9],[100,2,9]]})).unwrap();
+        let last = s.execute("line", &json!({"points":[[20,-3,10],[80,-3,11]]})).unwrap();
+        let mut design = json!({
+            "name":"Connected","axis":axis["handle"],"range":[0,100],"interval":5,"centerlineNumber":1,
+            "left":{"width":0},"right":{"width":0},"crossfall":[],
+            "top":{"inherit":false,"rules":[{"number":2,"from":1,"offset":-2},{"number":3,"from":1,"offset":2}]},
+            "references":[{"number":4,"handle":first["handles"][0]},{"number":5,"handle":last["handles"][0]}],
+            "layers":[{"name":"Base","thickness":0,"template":{"inherit":false,"rules":[
+                {"number":6,"from":4,"fromReference":"line","connection":{"number":7,"from":5,"fromReference":"line"}}
+            ]}}]
+        });
+        let cut = |s: &mut Session, station| s.execute("tin.road.section", &json!({"design":design,"station":station})).unwrap();
+        let middle = cut(&mut s, 50);
+        assert_eq!(middle["layers"][1]["connections"], json!([[6, 7]]));
+        assert_eq!(middle["layers"][1]["nodes"][0]["elevation"], 9.0);
+        assert_eq!(middle["layers"][1]["nodes"][1]["elevation"], 10.5);
+        assert!(cut(&mut s, 10)["layers"][1]["nodes"].as_array().unwrap().is_empty());
+        let result = s.execute(BUILD, &design).unwrap();
+        assert!(result["surfaces"].is_array());
+        let doc = s.doc().unwrap();
+        let group = doc.groups.iter().find(|group| group.name == "Connected - Base").unwrap();
+        assert!(!group.members.is_empty());
+        assert!(group.members.iter().all(|&handle| matches!(&doc.model.get(handle).unwrap().kind,
+            EntityKind::Face3d(face) if face.corners.iter().all(|point| (20.0..=80.0).contains(&point.x)))));
+        design["layers"][0]["template"]["rules"].as_array_mut().unwrap().push(json!({"number":8,"from":1,"fromLayer":"Top","height":2}));
+        let problem = s.execute("tin.road.section", &json!({"design":design,"station":50})).unwrap_err();
+        assert!(problem.to_string().contains("conflicts with the straight connection"));
+    }
+
+    #[test]
+    fn a_road_extension_uses_the_first_reachable_target_at_each_station() {
+        let mut session = Session::default();
+        let axis = session.execute("3dpoly", &json!({"points":[[0,0,10],[100,0,10]]})).unwrap();
+        let design = json!({
+            "name":"Alternatives","axis":axis["handle"],"range":[0,100],"interval":5,"centerlineNumber":1,
+            "left":{"width":0},"right":{"width":0},"crossfall":[],
+            "top":{"inherit":false,"rules":[{"number":2,"from":1,"offset":-2},{"number":3,"from":1,"offset":2},
+                {"number":10,"from":1,"offset":-3,"height":-1,"helper":true,"stations":[0,60]},
+                {"number":10,"from":1,"offset":-3,"height":0,"helper":true,"stations":[40,60]},
+                {"number":11,"from":1,"offset":-3,"height":1,"helper":true,"stations":[0,60]},
+                {"number":12,"from":1,"offset":-4,"height":-1,"helper":true,"stations":[0,65]},
+                {"number":13,"from":1,"offset":-4,"height":1,"helper":true,"stations":[0,65]},
+                {"number":14,"from":1,"offset":-5,"height":-1,"helper":true},
+                {"number":15,"from":1,"offset":-5,"height":1,"helper":true}
+            ]},
+            "layers":[{"name":"Cut","thickness":0,"template":{"inherit":false,"rules":[
+                {"number":20,"from":1,"fromLayer":"Top","height":-0.5},
+                {"number":21,"from":20,"extension":{"grade":0,"target":[10,11],"targetLayer":"Top",
+                    "alternativeTargets":[{"points":[12,13],"layer":"Top"},{"points":[14,15],"layer":"Top"}]}}
+            ]}}]
+        });
+        let offset = |session: &mut Session, design: &Value, station| {
+            let section = session.execute("tin.road.section", &json!({"design":design,"station":station})).unwrap();
+            let node = section["layers"][1]["nodes"].as_array().unwrap().iter().find(|node| node["number"] == 21).unwrap();
+            assert!((node["elevation"].as_f64().unwrap() - 9.5).abs() < 1e-9);
+            node["offset"].as_f64().unwrap()
+        };
+        let first = offset(&mut session, &design, 20);
+        let second = offset(&mut session, &design, 50);
+        let third = offset(&mut session, &design, 80);
+        assert!(first > second && second > third);
+        session.execute(BUILD, &design).unwrap();
+        let saved = session.execute("tin.road.get", &json!({"name":"Alternatives"})).unwrap();
+        assert_eq!(offset(&mut session, &saved, 80), third);
+        let dir = crate::temp_dir::TempDir::new("road-alternative-targets");
+        let path = dir.path_str("alternatives.json");
+        session.execute("tin.road.instructions.save", &json!({"path":path,"design":saved})).unwrap();
+        let restored = session.execute("tin.road.instructions.load", &json!({"path":path})).unwrap();
+        assert_eq!(offset(&mut session, &restored, 50), second);
+
+        // Keep the bottom where neither of the junction's targets exists.
+        let mut opening = design;
+        for rule in opening["top"]["rules"].as_array_mut().unwrap() {
+            if matches!(rule["number"].as_u64(), Some(14 | 15)) {
+                rule["stations"] = json!([75, 100]);
+            }
+        }
+        let rules = opening["layers"][0]["template"]["rules"].as_array_mut().unwrap();
+        rules.push(json!({"number":22,"from":20,"offset":2}));
+        let mut wrong_grade = opening.clone();
+        wrong_grade["layers"][0]["template"]["rules"][1]["extension"]["grade"] = json!(-100);
+        assert!(session.execute(BUILD, &wrong_grade).unwrap_err().to_string().contains("cannot extend"));
+        let in_opening = session.execute("tin.road.section", &json!({"design":opening,"station":70})).unwrap();
+        let cut = &in_opening["layers"][1];
+        assert_eq!(cut["skipped_extensions"], json!([21]));
+        assert!(cut.get("missed_extensions").is_none());
+        assert!(cut["nodes"].as_array().unwrap().iter().all(|node| node["number"] != 21));
+        let preview = session.execute("tin.road.preview", &json!({"design":opening})).unwrap();
+        assert_eq!(preview["layers"][1]["incomplete"], false);
+        assert!(
+            preview["layers"][1]["triangles"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|face| { face.as_array().unwrap().iter().all(|p| p["x"].as_f64().is_some_and(|x| (65.0..=75.0).contains(&x))) })
+        );
+        assert_eq!(offset(&mut session, &opening, 80), third);
+        session.execute(BUILD, &opening).unwrap();
+        let saved = session.execute("tin.road.get", &json!({"name":"Alternatives"})).unwrap();
+        assert_eq!(offset(&mut session, &saved, 80), third);
+        let doc = session.doc().unwrap();
+        let model = |name| {
+            let group = doc.groups.iter().find(|group| group.name == name).unwrap();
+            group.members.iter().filter_map(|&handle| doc.model.get(handle))
+        };
+        let slope: Vec<_> = model("Alternatives - Cut - Lines")
+            .filter(|entity| road::line_number(&entity.common) == Some(21))
+            .filter_map(|entity| match &entity.kind {
+                EntityKind::Polyline3d(line) => Some(&line.points),
+                _ => None,
+            })
+            .collect();
+        assert!(slope.iter().any(|line| line.last().unwrap().x == 65.0));
+        assert!(slope.iter().any(|line| line[0].x == 75.0));
+        assert!(slope.iter().all(|line| line.last().unwrap().x <= 65.0 || line[0].x >= 75.0));
+        assert!(model("Alternatives - Cut").any(|entity| matches!(&entity.kind, EntityKind::Face3d(face)
+            if face.corners.iter().all(|p| p.x >= 65.0 && p.x <= 75.0))));
     }
 
     #[test]

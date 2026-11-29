@@ -1,0 +1,1 @@
+Junction Fit can triangulate narrow gaps between road surfaces inside the selected boundaries. The configurable horizontal gap limit applies to each layer, and the preview highlights the added triangles.

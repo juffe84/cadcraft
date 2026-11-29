@@ -1,7 +1,7 @@
 //! Direct editing of the model-space triangles that make up an existing surface.
 use std::collections::HashSet;
 
-use cadcraft_doc::{Drawing, EntityKind, Face3d, Group, Handle, Line, TIN_GROUP_DESCRIPTION};
+use cadcraft_doc::{Drawing, EntityKind, Face3d, Group, Handle, Line};
 use cadcraft_geom::{Bounds2, Vec2, Vec3, terrain};
 use serde_json::{Value, json};
 
@@ -427,7 +427,7 @@ impl Editor {
     }
 
     fn eligible(d: &Drawing) -> impl Iterator<Item = &Group> {
-        d.groups.iter().filter(|g| g.description == TIN_GROUP_DESCRIPTION && !g.members.is_empty() && g.members.len() <= MAX_FACES)
+        d.groups.iter().filter(|g| g.is_standalone_terrain_surface() && !g.members.is_empty() && g.members.len() <= MAX_FACES)
     }
 }
 
