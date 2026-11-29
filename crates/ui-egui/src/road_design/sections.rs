@@ -5,7 +5,7 @@ use cadcraft_doc::road::{
     ConstructionLayer, Design, ReferenceLine, SectionConnection, SectionConstruction, SectionExtension, SectionExtensionTarget, SectionRule, Template,
 };
 use cadcraft_geom::{
-    Vec2, Vec3,
+    Bounds2, Vec2, Vec3,
     terrain::road::{ExtensionSide, ReferencePoint, Section, SectionLayer, SectionReference, section_layer_grade_hit},
 };
 use egui::{Align2, Pos2, Rect, Stroke, pos2, vec2};
@@ -50,15 +50,109 @@ struct Preview {
 struct SectionView {
     zoom: f32,
     center: egui::Vec2,
+    reference_distance: f64,
+    vertical_scale: VerticalScale,
+    vertical_ratio: f64,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum VerticalScale {
+    Automatic,
+    Equal,
+    Custom,
+}
+
+impl VerticalScale {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Automatic => t("Automatic"),
+            Self::Equal => "1:1",
+            Self::Custom => t("Custom"),
+        }
+    }
 }
 
 impl Default for SectionView {
     fn default() -> Self {
-        Self { zoom: 1.0, center: egui::Vec2::ZERO }
+        Self { zoom: 1.0, center: egui::Vec2::ZERO, reference_distance: 50.0, vertical_scale: VerticalScale::Automatic, vertical_ratio: 10.0 }
     }
 }
 
 impl SectionView {
+    fn reset_zoom(&mut self) {
+        self.zoom = 1.0;
+        self.center = egui::Vec2::ZERO;
+    }
+
+    fn reference_control(&mut self, ui: &mut egui::Ui) {
+        let label = t("Reference Display Distance");
+        let caption = ui.label(label);
+        let response = ui
+            .add(egui::DragValue::new(&mut self.reference_distance).speed(1.0).range(0.0..=f64::MAX).max_decimals(3))
+            .labelled_by(caption.id)
+            .on_hover_text(t("Maximum distance from the centerline on each side, in drawing units. Enter 0 to show all references."));
+        record_widget(ui, &response, label, "spinbutton", None);
+        if response.changed() {
+            self.reset_zoom();
+        }
+    }
+
+    fn vertical_scale_control(&mut self, ui: &mut egui::Ui) {
+        let label = t("Vertical Scale");
+        let caption = ui.label(label);
+        let previous = self.vertical_scale;
+        let description = t("Horizontal to vertical ratio. At 1:10, one unit of elevation is drawn ten times as tall as one unit of distance.");
+        let response = egui::ComboBox::from_id_salt("road-section-vertical-scale")
+            .selected_text(self.vertical_scale.label())
+            .show_ui(ui, |ui| {
+                for mode in [VerticalScale::Automatic, VerticalScale::Equal, VerticalScale::Custom] {
+                    if ui.selectable_value(&mut self.vertical_scale, mode, mode.label()).clicked() {
+                        ui.close();
+                    }
+                }
+            })
+            .response
+            .labelled_by(caption.id)
+            .on_hover_text(description);
+        record_widget(ui, &response, label, "combobox", None);
+        if previous != self.vertical_scale {
+            self.reset_zoom();
+        }
+        if self.vertical_scale == VerticalScale::Custom {
+            let label = t("Vertical Scale Ratio");
+            let caption = ui.label(label);
+            let response = ui
+                .add(
+                    egui::DragValue::new(&mut self.vertical_ratio)
+                        .prefix("1:")
+                        .speed(0.1)
+                        .max_decimals(3)
+                        .range(0.001..=1000.0)
+                        .custom_parser(|text| decimal(text.trim().strip_prefix("1:").unwrap_or(text))),
+                )
+                .labelled_by(caption.id)
+                .on_hover_text(description);
+            record_widget(ui, &response, label, "spinbutton", None);
+            if response.changed() {
+                self.reset_zoom();
+            }
+        }
+    }
+
+    fn fitted_spans(&self, bounds: Bounds2, inner: Rect, has_pipe: bool) -> Vec2 {
+        let width = bounds.width().max(0.01);
+        let height = bounds.height();
+        let (height, ratio) = match self.vertical_scale {
+            VerticalScale::Automatic if !has_pipe => return Vec2::new(width, height.max(width * 0.07)),
+            VerticalScale::Automatic => (height.max(width * 0.07), 1.0),
+            VerticalScale::Equal => (height, 1.0),
+            VerticalScale::Custom => (height, self.vertical_ratio),
+        };
+        let pixels = Vec2::new(f64::from(inner.width()), f64::from(inner.height()));
+        let units_per_pixel = (width / pixels.x).max(height * ratio / pixels.y);
+        Vec2::new(units_per_pixel * pixels.x, units_per_pixel * pixels.y / ratio)
+    }
+
     fn zoom_at(&mut self, factor: f32, anchor: egui::Vec2) {
         let next = (self.zoom * factor).clamp(1.0, 32.0);
         self.center += anchor * (self.zoom.recip() - next.recip());
@@ -79,7 +173,7 @@ impl SectionView {
             self.zoom_at(1.0 / 1.5, egui::Vec2::ZERO);
         }
         if navigation_button(ui, Icon::ZoomFit, "Fit Cross Section", self.zoom > 1.0) {
-            *self = Self::default();
+            self.reset_zoom();
         }
     }
 
@@ -728,7 +822,7 @@ impl Editor {
             self.axis.clone_from(&design.axis);
             self.station = design.range[0].to_string();
             self.cache = None;
-            self.view = SectionView::default();
+            self.view.reset_zoom();
         }
         ui.strong(t("Cross Section"));
         if design.axis.is_empty() {
@@ -760,6 +854,8 @@ impl Editor {
             let label = t("Show Elevations");
             let show = ui.checkbox(&mut self.show_elevations, label);
             record_widget(ui, &show, label, "checkbox", Some(self.show_elevations));
+            self.view.reference_control(ui);
+            self.view.vertical_scale_control(ui);
         });
         let Some(station) = parse_station(&self.station) else {
             ui.label(t("Enter a station number."));
@@ -1707,7 +1803,18 @@ fn graph(
     crossfall_targets: &BTreeMap<u32, Option<u32>>,
 ) {
     let layers = &section.layers[..=active];
-    let references = &section.references;
+    let displayed: Vec<_> = section
+        .references
+        .iter()
+        .copied()
+        .filter(|reference| view.reference_distance == 0.0 || reference.line.x.abs() <= view.reference_distance)
+        .collect();
+    let references = displayed.as_slice();
+    let hidden = section.references.len() - references.len();
+    if hidden > 0 {
+        let status = ui.label(crate::tf!("References beyond display distance: {count}", count = hidden));
+        ui.ctx().accesskit_node_builder(status.id, |node| node.set_live(egui::accesskit::Live::Polite));
+    }
     let (mut draft, mut crossfall) = match draft {
         Some(draft) if draft.crossfall_only => (None, Some(&mut draft.number)),
         other => (other, None),
@@ -1718,7 +1825,7 @@ fn graph(
     let segment_pick = pick.filter(|_| !picking_helpers);
     let sense = if segment_pick.is_some() || crossfall.is_some() { egui::Sense::click_and_drag() } else { egui::Sense::drag() };
     let available = ui.available_height();
-    let height = if available.is_finite() { (available * 0.55).max(96.0) } else { 162.0 };
+    let height = if available.is_finite() { (available * 0.65).max(96.0) } else { 200.0 };
     let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width().max(230.0), height), sense);
     let points = || layers.iter().flat_map(|l| &l.nodes);
     let inner = rect.shrink2(vec2(29.0, 26.0));
@@ -1729,21 +1836,14 @@ fn graph(
             [center - delta, center + delta]
         })
     });
-    let mut bounds = cadcraft_geom::Bounds2::from_points(points().map(|node| Vec2::new(node.offset, node.elevation)).chain(ref_bounds));
+    let mut bounds = Bounds2::from_points(points().map(|node| Vec2::new(node.offset, node.elevation)).chain(ref_bounds));
     for reference in references.iter().filter(|reference| reference.plan_only) {
         bounds.min.x = bounds.min.x.min(reference.line.x);
         bounds.max.x = bounds.max.x.max(reference.line.x);
     }
     let center = bounds.center();
-    let mut span_x = bounds.width().max(0.01);
-    let mut span_y = bounds.height().max(span_x * 0.07);
-    if references.iter().any(|reference| reference.pipe.is_some()) {
-        // A uniform section scale keeps the pipe and its four points aligned.
-        let scale = (span_x / f64::from(inner.width())).max(span_y / f64::from(inner.height()));
-        span_x = scale * f64::from(inner.width());
-        span_y = scale * f64::from(inner.height());
-    }
-    let project = |x: f64, z: f64| -> Pos2 { view.project(vec2(((x - center.x) / span_x) as f32, -((z - center.y) / span_y) as f32), inner) };
+    let span = view.fitted_spans(bounds, inner, references.iter().any(|reference| reference.pipe.is_some()));
+    let project = |x: f64, z: f64| -> Pos2 { view.project(vec2(((x - center.x) / span.x) as f32, -((z - center.y) / span.y) as f32), inner) };
     let segments = Segment::collect(layers, project);
     let painter = ui.painter_at(rect);
     let mut description = String::new();
@@ -2356,6 +2456,66 @@ mod tests {
         h.get_by_label("Fit Cross Section").click_accesskit();
         h.run_steps(16);
         assert_eq!(h.state().road_design.section.view.zoom, 1.0);
+    }
+
+    #[test]
+    fn locks_the_vertical_to_horizontal_scale_ratio_while_fitting_and_zooming() {
+        let mut h = road_harness();
+        let bounds = Bounds2::new(Vec2::new(-20.0, 5.0), Vec2::new(20.0, 25.0));
+        let choose = |h: &mut Harness<'_, CadApp>, choice: &str| {
+            h.get_by_role_and_label(egui::Role::ComboBox, "Vertical Scale").click();
+            h.run_steps(3);
+            h.get_by_label(choice).click();
+            h.run_steps(3);
+        };
+        let check_ratio = |view: &SectionView, ratio: f32| {
+            for size in [vec2(600.0, 180.0), vec2(740.0, 445.0)] {
+                let inner = Rect::from_min_size(Pos2::ZERO, size);
+                for has_pipe in [false, true] {
+                    let span = view.fitted_spans(bounds, inner, has_pipe);
+                    assert!(span.x >= bounds.width() - 1e-9 && span.y >= bounds.height() - 1e-9);
+                    let unit = |x, z| view.project(vec2((x / span.x) as f32, (z / span.y) as f32), inner);
+                    let horizontal = unit(1.0, 0.0).x - unit(0.0, 0.0).x;
+                    let vertical = unit(0.0, 1.0).y - unit(0.0, 0.0).y;
+                    assert!((vertical / horizontal - ratio).abs() < 0.001);
+                }
+            }
+        };
+        choose(&mut h, "1:1");
+        check_ratio(&h.state().road_design.section.view, 1.0);
+        choose(&mut h, "Custom");
+        check_ratio(&h.state().road_design.section.view, 10.0);
+        h.get_by_label("Vertical Scale Ratio").set_value_accesskit(6.0);
+        h.run_steps(3);
+        h.get_by_label("Zoom In Cross Section").click_accesskit();
+        h.run_steps(3);
+        let view = &h.state().road_design.section.view;
+        assert!(view.zoom > 1.0);
+        check_ratio(view, 6.0);
+    }
+
+    #[test]
+    fn limits_displayed_references_without_removing_them_from_the_design() {
+        let mut h = road_harness();
+        let app = h.state_mut();
+        let near = app.session.execute("line", &json!({"points":[[0,3,10],[100,3,11]]})).unwrap();
+        let far = app.session.execute("line", &json!({"points":[[0,-250,30],[100,-250,31]]})).unwrap();
+        let design = app.road_design.design.as_mut().unwrap();
+        design.references = serde_json::from_value(json!([
+            {"number": 10, "handle": near["handles"][0]},
+            {"number": 11, "handle": far["handles"][0]},
+        ]))
+        .unwrap();
+        h.run_steps(3);
+        let chart = h.get_by_role(egui::Role::Image);
+        let label = chart.accesskit_node().label().unwrap();
+        assert!(label.contains("Reference 10"));
+        assert!(!label.contains("Reference 11"));
+        assert!(chart.rect().width() > h.get_by_role_and_label(egui::Role::Window, "Road Design").rect().width() * 0.5);
+        h.get_by_label("Reference Display Distance").set_value_accesskit(0.0);
+        h.run_steps(3);
+        assert!(h.get_by_role(egui::Role::Image).accesskit_node().label().unwrap().contains("Reference 11"));
+        assert_eq!(h.state().road_design.design.as_ref().unwrap().references.len(), 2);
     }
 
     #[test]

@@ -83,10 +83,7 @@ impl Preview {
 
 pub(crate) fn paint_preview(app: &CadApp, painter: &Painter, project: impl Fn(Vec3) -> Option<Pos2>) {
     let state = &app.road_design;
-    if app.ui.dialog.as_deref() != Some(super::DIALOG)
-        || !super::available(app)
-        || app.session.state().ok().map(|drawing| drawing.uid) != state.document
-    {
+    if !super::is_open(app) || !super::available(app) || app.session.state().ok().map(|drawing| drawing.uid) != state.document {
         return;
     }
     let tokens = Tokens::get();

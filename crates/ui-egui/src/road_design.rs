@@ -30,6 +30,7 @@ pub(crate) struct State {
     design: Option<Design>,
     message: Option<String>,
     focus: bool,
+    detached: bool,
     show_surface_options: bool,
     section: sections::Editor,
     live: live::Preview,
@@ -115,7 +116,15 @@ pub(crate) fn available(app: &CadApp) -> bool {
 }
 
 pub(crate) fn picking_station(app: &CadApp) -> bool {
-    app.ui.dialog.as_deref() == Some(DIALOG) && app.road_design.section.picking_station()
+    is_open(app) && app.road_design.section.picking_station()
+}
+
+pub(crate) fn detached(app: &CadApp) -> bool {
+    app.road_design.detached
+}
+
+fn is_open(app: &CadApp) -> bool {
+    detached(app) || app.ui.dialog.as_deref() == Some(DIALOG)
 }
 
 pub(crate) fn cancel_station_pick(app: &mut CadApp) -> bool {
@@ -271,14 +280,18 @@ fn combination_controls(ui: &mut egui::Ui, design: &mut Design) {
 
 pub(crate) fn dialog(app: &mut CadApp, ctx: &egui::Context, open: &mut bool) {
     if !available(app) {
+        app.road_design.detached = false;
+        app.road_design.section.cancel_station_pick();
         *open = false;
         return;
     }
     let doc = app.session.state().ok().map(|state| state.uid);
     let mut state = std::mem::take(&mut app.road_design);
     let focus = std::mem::take(&mut state.focus);
+    let native_windows = !ctx.embed_viewports();
+    let detached = state.detached && native_windows;
     if state.document != doc {
-        state = State { document: doc, ..Default::default() };
+        state = State { document: doc, detached, ..Default::default() };
     }
     if state.design.is_none() || focus {
         if let Err(error) = reload(app, &mut state) {
@@ -305,165 +318,171 @@ pub(crate) fn dialog(app: &mut CadApp, ctx: &egui::Context, open: &mut bool) {
     let mut save_file = false;
     let mut load_file = false;
     let mut export_file = false;
-    let bounds = ctx.content_rect();
-    let compact = bounds.height() < 400.0 || bounds.width() < 760.0;
-    egui::Window::new(t("Road Design"))
-        .id(egui::Id::unique(DIALOG))
-        .open(open)
-        .default_size(egui::vec2(960.0, 515.0))
-        .min_size(egui::vec2(if compact { 340.0_f32.min(bounds.width()) } else { 720.0 }, 350.0_f32.min(bounds.height())))
-        .constrain_to(bounds)
-        .resizable(true)
-        .vscroll(compact)
-        .show(ctx, |ui| {
-            if !compact {
-                ui.set_min_height(ui.available_height());
-            }
-            let Some(design) = &mut state.design else { return };
-            if show_road_picker {
-                ui.horizontal_wrapped(|ui| {
-                    let caption = ui.label(t("Road"));
-                    let response = egui::ComboBox::from_id_salt("saved-road")
-                        .selected_text(&design.name)
-                        .show_ui(ui, |ui| {
-                            for name in &roads {
-                                if ui.selectable_label(name.eq_ignore_ascii_case(&design.name), name).clicked()
-                                    && !name.eq_ignore_ascii_case(&design.name)
-                                {
-                                    load_name = Some(name.clone());
-                                }
-                            }
-                        })
-                        .response
-                        .labelled_by(caption.id);
-                    record_widget(ui, &response, t("Road"), "combobox", None);
-                    create = choose_button(ui, "New Road");
-                });
-            }
-            if !design.axis.is_empty() {
-                state.section.layers(ui, design, &mut state.message);
-            }
+    let mut toggle_window = false;
+    show_window(ctx, open, detached, focus, |ui, compact| {
+        if !compact {
+            ui.set_min_height(ui.available_height());
+        }
+        let Some(design) = &mut state.design else { return };
+        if show_road_picker {
             ui.horizontal_wrapped(|ui| {
-                if !state.axes.is_empty() {
-                    let caption = ui.label(t("Centerline"));
-                    let active = state.axes.iter().find(|axis| axis.handle == design.axis);
-                    let combo = egui::ComboBox::from_id_salt("road-axis")
-                        .selected_text(active.map_or(if design.axis.is_empty() { t("Choose a centerline") } else { &design.axis }, |axis| &axis.name))
-                        .show_ui(ui, |ui| {
-                            let mut picked = None;
-                            for axis in &state.axes {
-                                if ui.selectable_label(axis.handle == design.axis, &axis.name).clicked() {
-                                    picked = Some(axis);
-                                }
+                let caption = ui.label(t("Road"));
+                let response = egui::ComboBox::from_id_salt("saved-road")
+                    .selected_text(&design.name)
+                    .show_ui(ui, |ui| {
+                        for name in &roads {
+                            if ui.selectable_label(name.eq_ignore_ascii_case(&design.name), name).clicked()
+                                && !name.eq_ignore_ascii_case(&design.name)
+                            {
+                                load_name = Some(name.clone());
                             }
-                            picked
-                        });
-                    record_widget(ui, &combo.response.labelled_by(caption.id), t("Centerline"), "combobox", None);
-                    if let Some(axis) = combo.inner.flatten() {
-                        set_axis(design, axis);
-                    }
-                }
-                if choose_button(ui, "Use Selected Centerline") {
-                    state.message = match selection.as_slice() {
-                        [handle] => match app
-                            .run("tin.road.axis", json!({"handle":handle}))
-                            .and_then(|value| serde_json::from_value::<Axis>(value).map_err(|e| e.to_string()))
-                        {
-                            Ok(axis) => {
-                                set_axis(design, &axis);
-                                None
-                            }
-                            Err(message) => Some(message),
-                        },
-                        _ => Some(t("Select one open line or polyline on the canvas.").into()),
-                    };
-                }
-                let label = t("Section Interval");
-                let caption = ui.label(label);
-                let response =
-                    ui.add(egui::DragValue::new(&mut design.interval).speed(0.1).max_decimals(4).range(0.0001..=f64::MAX)).labelled_by(caption.id);
-                record_widget(ui, &response, label, "slider", None);
-                if !app.services.no_file_system {
-                    if app.services.pick_save.is_some() {
-                        save_file = enabled_button(ui, "Save Instructions…", !design.axis.is_empty());
-                    }
-                    if app.services.pick_road_instructions.is_some() {
-                        load_file = choose_button(ui, "Load Instructions…");
-                    }
-                }
-                if !design.axis.is_empty() {
-                    let label = t("Road Surface Options");
-                    let button = ui.add(egui::Button::new(label).selected(state.show_surface_options));
-                    if button.clicked() {
-                        state.show_surface_options = !state.show_surface_options;
-                    }
-                    record_widget(ui, &button, label, "button", Some(state.show_surface_options));
-                    ui.ctx().accesskit_node_builder(button.id, |node| node.set_expanded(state.show_surface_options));
-                }
-                if !show_road_picker {
-                    create = choose_button(ui, "New Road");
-                }
+                        }
+                    })
+                    .response
+                    .labelled_by(caption.id);
+                record_widget(ui, &response, t("Road"), "combobox", None);
+                create = choose_button(ui, "New Road");
             });
-            if state.show_surface_options && !design.axis.is_empty() {
-                ui.group(|ui| combination_controls(ui, design));
+        }
+        if !design.axis.is_empty() {
+            state.section.layers(ui, design, &mut state.message);
+        }
+        ui.horizontal_wrapped(|ui| {
+            if !state.axes.is_empty() {
+                let caption = ui.label(t("Centerline"));
+                let active = state.axes.iter().find(|axis| axis.handle == design.axis);
+                let combo = egui::ComboBox::from_id_salt("road-axis")
+                    .selected_text(active.map_or(if design.axis.is_empty() { t("Choose a centerline") } else { &design.axis }, |axis| &axis.name))
+                    .show_ui(ui, |ui| {
+                        let mut picked = None;
+                        for axis in &state.axes {
+                            if ui.selectable_label(axis.handle == design.axis, &axis.name).clicked() {
+                                picked = Some(axis);
+                            }
+                        }
+                        picked
+                    });
+                record_widget(ui, &combo.response.labelled_by(caption.id), t("Centerline"), "combobox", None);
+                if let Some(axis) = combo.inner.flatten() {
+                    set_axis(design, axis);
+                }
             }
-            if compact || design.axis.is_empty() {
-                state.section.graph(app, ui, design);
-            } else {
-                ui.columns(2, |columns| {
-                    let left = &mut columns[0];
-                    state.section.graph(app, left, design);
-                    let footer = 2.0 * (left.spacing().interact_size.y + left.spacing().item_spacing.y);
-                    egui::ScrollArea::vertical()
-                        .id_salt("road-instruction-form")
-                        .min_scrolled_height(0.0)
-                        .max_height((left.available_height() - footer).max(96.0))
-                        .show(left, |ui| {
-                            state.section.reference_controls(app, ui, design, &selection, &mut state.message);
-                            state.section.instruction_form(ui, &mut app.session, design, &selection, &mut state.message);
-                        });
-                    let ui = &mut columns[1];
-                    ui.strong(t("Instructions"));
-                    egui::ScrollArea::vertical()
-                        .id_salt("road-instructions")
-                        .min_scrolled_height(0.0)
-                        .max_height((ui.available_height() - footer).max(96.0))
-                        .show(ui, |ui| state.section.instruction_list(ui, design, &mut state.message));
-                });
+            if choose_button(ui, "Use Selected Centerline") {
+                state.message = match selection.as_slice() {
+                    [handle] => match app
+                        .run("tin.road.axis", json!({"handle":handle}))
+                        .and_then(|value| serde_json::from_value::<Axis>(value).map_err(|e| e.to_string()))
+                    {
+                        Ok(axis) => {
+                            set_axis(design, &axis);
+                            None
+                        }
+                        Err(message) => Some(message),
+                    },
+                    _ => Some(t("Select one open line or polyline on the canvas.").into()),
+                };
             }
-            if let Some(status) = state.live.status() {
-                let response = ui.label(status);
-                ui.ctx().accesskit_node_builder(response.id, |node| node.set_live(egui::accesskit::Live::Polite));
+            let label = t("Section Interval");
+            let caption = ui.label(label);
+            let response =
+                ui.add(egui::DragValue::new(&mut design.interval).speed(0.1).max_decimals(4).range(0.0001..=f64::MAX)).labelled_by(caption.id);
+            record_widget(ui, &response, label, "slider", None);
+            if !app.services.no_file_system {
+                if app.services.pick_save.is_some() {
+                    save_file = enabled_button(ui, "Save Instructions…", !design.axis.is_empty());
+                }
+                if app.services.pick_road_instructions.is_some() {
+                    load_file = choose_button(ui, "Load Instructions…");
+                }
             }
             if !design.axis.is_empty() {
-                ui.separator();
-                if compact {
-                    state.section.reference_controls(app, ui, design, &selection, &mut state.message);
-                    state.section.instruction_form(ui, &mut app.session, design, &selection, &mut state.message);
-                    ui.strong(t("Instructions"));
-                    state.section.instruction_list(ui, design, &mut state.message);
+                let label = t("Road Surface Options");
+                let button = ui.add(egui::Button::new(label).selected(state.show_surface_options));
+                if button.clicked() {
+                    state.show_surface_options = !state.show_surface_options;
                 }
-                ui.horizontal_wrapped(|ui| {
-                    if design.top.inherit || !design.top.rules.is_empty() {
-                        build = enabled_button(ui, "Build Road Surfaces", !state.section.is_editing());
-                        if app.services.pick_save.is_some() {
-                            export_file = enabled_button(ui, "Export Road LandXML…", !state.section.is_editing());
-                        }
-                    }
-                    let surface = format!("{} - {}", design.name, state.section.selected_layer(design));
-                    if app.session.doc().is_ok_and(|doc| {
-                        doc.groups.iter().any(|group| group.name == surface && group.description.starts_with(cadcraft_doc::road::SURFACE_PREFIX))
-                    }) && choose_button(ui, "Open in Surface Editor")
-                    {
-                        edit_surface = Some(surface);
-                    }
-                });
+                record_widget(ui, &button, label, "button", Some(state.show_surface_options));
+                ui.ctx().accesskit_node_builder(button.id, |node| node.set_expanded(state.show_surface_options));
             }
-            if let Some(message) = &state.message {
-                let status = ui.label(message);
-                ui.ctx().accesskit_node_builder(status.id, |node| node.set_live(egui::accesskit::Live::Polite));
+            if native_windows {
+                toggle_window = choose_button(ui, if detached { "Move to Main Window" } else { "Open in Separate Window" });
+            }
+            if !show_road_picker {
+                create = choose_button(ui, "New Road");
             }
         });
+        if state.show_surface_options && !design.axis.is_empty() {
+            ui.group(|ui| combination_controls(ui, design));
+        }
+        if compact || design.axis.is_empty() {
+            state.section.graph(app, ui, design);
+        } else {
+            let width = ui.available_width();
+            let footer = 2.0 * (ui.spacing().interact_size.y + ui.spacing().item_spacing.y);
+            let height = (ui.available_height() - footer).max(225.0);
+            ui.allocate_ui(egui::vec2(width, height), |ui| {
+                egui::Panel::right("road-instructions-sidebar")
+                    .default_size((width * 0.30).clamp(205.0, 360.0))
+                    .size_range(190.0..=(width * 0.48).min(540.0))
+                    .resizable(true)
+                    .show(ui, |ui| {
+                        ui.set_min_width(ui.available_width());
+                        ui.strong(t("Instructions"));
+                        egui::ScrollArea::vertical().id_salt("road-instructions").show(ui, |ui| {
+                            state.section.instruction_list(ui, design, &mut state.message);
+                        });
+                    });
+                state.section.graph(app, ui, design);
+                egui::ScrollArea::vertical()
+                    .id_salt("road-instruction-form")
+                    .min_scrolled_height(0.0)
+                    .max_height(ui.available_height().max(64.0))
+                    .show(ui, |ui| {
+                        state.section.reference_controls(app, ui, design, &selection, &mut state.message);
+                        state.section.instruction_form(ui, &mut app.session, design, &selection, &mut state.message);
+                    });
+            });
+        }
+        if let Some(status) = state.live.status() {
+            let response = ui.label(status);
+            ui.ctx().accesskit_node_builder(response.id, |node| node.set_live(egui::accesskit::Live::Polite));
+        }
+        if !design.axis.is_empty() {
+            ui.separator();
+            if compact {
+                state.section.reference_controls(app, ui, design, &selection, &mut state.message);
+                state.section.instruction_form(ui, &mut app.session, design, &selection, &mut state.message);
+                ui.strong(t("Instructions"));
+                state.section.instruction_list(ui, design, &mut state.message);
+            }
+            ui.horizontal_wrapped(|ui| {
+                if design.top.inherit || !design.top.rules.is_empty() {
+                    build = enabled_button(ui, "Build Road Surfaces", !state.section.is_editing());
+                    if app.services.pick_save.is_some() {
+                        export_file = enabled_button(ui, "Export Road LandXML…", !state.section.is_editing());
+                    }
+                }
+                let surface = format!("{} - {}", design.name, state.section.selected_layer(design));
+                if app.session.doc().is_ok_and(|doc| {
+                    doc.groups.iter().any(|group| group.name == surface && group.description.starts_with(cadcraft_doc::road::SURFACE_PREFIX))
+                }) && choose_button(ui, "Open in Surface Editor")
+                {
+                    edit_surface = Some(surface);
+                }
+            });
+        }
+        if let Some(message) = &state.message {
+            let status = ui.label(message);
+            ui.ctx().accesskit_node_builder(status.id, |node| node.set_live(egui::accesskit::Live::Polite));
+        }
+    });
+    state.detached = *open && (detached != toggle_window);
+    if toggle_window && *open {
+        if detached {
+            app.ui.dialog = Some(DIALOG.into());
+        }
+        ctx.request_repaint();
+    }
 
     if let Some(name) = load_name {
         if let Some(working) = state.working_roads.remove(&name.to_ascii_lowercase()) {
@@ -509,5 +528,43 @@ pub(crate) fn dialog(app: &mut CadApp, ctx: &egui::Context, open: &mut bool) {
         load_instructions(app);
     } else if export_file && let Some(design) = app.road_design.design.clone() {
         export_landxml(app, design);
+    }
+}
+
+fn show_window(ctx: &egui::Context, open: &mut bool, detached: bool, focus: bool, mut contents: impl FnMut(&mut egui::Ui, bool)) {
+    let is_compact = |size: egui::Vec2| size.y < 400.0 || size.x < 720.0;
+    let title = t("Road Design");
+    if detached {
+        let id = egui::ViewportId::from_hash_of(DIALOG);
+        let builder = egui::ViewportBuilder::default().with_title(title).with_inner_size([1100.0, 690.0]).with_min_inner_size([480.0, 370.0]);
+        ctx.show_viewport_immediate(id, builder, |ui, class| {
+            if class != egui::ViewportClass::EmbeddedWindow && ui.input(|input| input.viewport().close_requested()) {
+                *open = false;
+                return;
+            }
+            if focus && class != egui::ViewportClass::EmbeddedWindow {
+                ui.ctx().send_viewport_cmd(egui::ViewportCommand::Focus);
+            }
+            let compact = is_compact(ui.available_size());
+            egui::CentralPanel::default().show(ui, |ui| {
+                if compact {
+                    egui::ScrollArea::vertical().show(ui, |ui| contents(ui, true));
+                } else {
+                    contents(ui, false);
+                }
+            });
+        });
+    } else {
+        let bounds = ctx.content_rect();
+        let compact = is_compact(bounds.size());
+        egui::Window::new(title)
+            .id(egui::Id::unique(DIALOG))
+            .open(open)
+            .default_size(egui::vec2(1000.0, 580.0))
+            .min_size(egui::vec2(if compact { 340.0_f32.min(bounds.width()) } else { 720.0 }, 350.0_f32.min(bounds.height())))
+            .constrain_to(bounds)
+            .resizable(true)
+            .vscroll(compact)
+            .show(ctx, |ui| contents(ui, compact));
     }
 }

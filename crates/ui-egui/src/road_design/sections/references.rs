@@ -363,10 +363,15 @@ pub(super) fn paint(
         let mut handle_size = 24.0;
         if let Some((center, radius)) = reference.circle() {
             let at = project(center.x, center.y);
-            let edge = project(center.x + radius, center.y);
-            let pixels = at.distance(edge);
-            painter.circle_stroke(at, pixels, Stroke::new(1.6, color));
-            handle_size = (pixels * 1.25).clamp(2.0, 24.0);
+            let rx = (project(center.x + radius, center.y).x - at.x).abs();
+            let ry = (project(center.x, center.y + radius).y - at.y).abs();
+            let stroke = Stroke::new(1.6, color);
+            if (rx - ry).abs() < 0.01 {
+                painter.circle_stroke(at, rx, stroke);
+            } else {
+                painter.add(egui::Shape::ellipse_stroke(at, vec2(rx, ry), stroke));
+            }
+            handle_size = (rx.min(ry) * 1.25).clamp(2.0, 24.0);
             parts = &ReferencePoint::PIPE_POINTS;
         }
         let number_at = reference.point(ReferencePoint::Crown).unwrap_or(reference.line);

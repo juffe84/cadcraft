@@ -13,6 +13,10 @@ pub fn show(app: &mut CadApp, ctx: &egui::Context) {
     crate::attentry::show(app, ctx);
     crate::line_editor::show(app, ctx);
     crate::quick::quick_properties(app, ctx);
+    if crate::road_design::detached(app) && app.ui.dialog.as_deref() != Some(crate::road_design::DIALOG) {
+        let mut open = true;
+        crate::road_design::dialog(app, ctx, &mut open);
+    }
     let Some(d) = app.ui.dialog.clone() else {
         crate::terrain_display::restore_focus(ctx);
         return;
