@@ -100,7 +100,12 @@ fn resolve_target(s: &Session, p: &Value, baseline: &Baseline) -> Result<SurveyP
         let w = point3_req(s, "survey.calc", p, "at")?;
         return Ok(SurveyPoint::from_world(w));
     }
-    let default_z = p.get("z").and_then(Value::as_f64).filter(|v| v.is_finite()).unwrap_or(baseline.p1.z);
+    let default_z = p
+        .get("z")
+        .and_then(Value::as_f64)
+        .filter(|v| v.is_finite())
+        .or_else(|| p.get("dz").and_then(Value::as_f64).filter(|v| v.is_finite()).map(|dz| baseline.p1.z + dz))
+        .unwrap_or(baseline.p1.z);
     if let (Some(a), Some(b)) = (
         p.get("a").and_then(Value::as_f64).filter(|v| v.is_finite()),
         p.get("b").and_then(Value::as_f64).filter(|v| v.is_finite()),
@@ -141,7 +146,7 @@ fn format_result(s: &Session, res: &SurveyResult) -> String {
         String::new()
     };
     format!(
-        "N(X) = {}  E(Y) = {}  Z = {}\nA = {}  B = {}  dZ(P1) = {}  dZ(Line) = {}\nDist2D = {}  Dist3D = {}  Azimuth = {}  Slope = {:.2}%{}",
+        "X = {}  Y = {}  Z = {}\nA = {}  B = {}  dZ(P1) = {}  dZ(Line) = {}\nDist2D = {}  Dist3D = {}  Angle = {}  Slope = {:.2}%{}",
         fmt_d(s, res.point.x),
         fmt_d(s, res.point.y),
         fmt_d(s, res.point.z),

@@ -1,52 +1,50 @@
-//! Baseline, orthogonal (rectangular), and polar (radial) surveying calculations.
+//! Baseline, orthogonal (rectangular), and polar (radial) coordinate calculations.
 //!
-//! Coordinates follow the surveying convention where `x` is Northing (+N), `y` is Easting (+E),
-//! and `z` is elevation. Azimuths are measured clockwise from North (`+x`), in `[0, 360)` degrees
-//! or `[0, 400)` gons. Use [`SurveyPoint::from_world`] and [`SurveyPoint::to_world`] to convert
-//! between CADCraft world coordinates (`x = East, y = North, z = Elevation`) and surveying
-//! coordinates.
+//! Coordinates use CADCraft's standard 3D world coordinate system (`x`, `y`, `z`), with angles
+//! measured counter-clockwise from `+X` in `[0, 360)` degrees or `[0, 400)` gons.
+//!
+//! For a reference baseline `P1 -> P2`:
+//! - `A` is the longitudinal distance along `P1 -> P2` from `P1`.
+//! - `B` is the perpendicular offset from `P1 -> P2` (`-` left, `+` right when looking from `P1` to `P2`).
 
 use crate::{EPS, TAU, Vec3, norm_angle};
 
-/// A 3D point in surveying coordinates (`x = North`, `y = East`, `z = Elevation`).
+/// A 3D point in CAD world coordinates (`x`, `y`, `z`).
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct SurveyPoint {
-    /// Northing (Pohjoinen).
     pub x: f64,
-    /// Easting (Itä).
     pub y: f64,
-    /// Elevation (Korkeus).
     pub z: f64,
 }
 
 impl SurveyPoint {
-    /// Create a surveying point from `(x = North, y = East, z = Elevation)`.
+    /// Create a point from `(x, y, z)`.
     pub const fn new(x: f64, y: f64, z: f64) -> Self {
         Self { x, y, z }
     }
 
-    /// Convert from CADCraft world coordinates (`x = East, y = North, z = Elevation`).
+    /// Convert from [`Vec3`].
     pub const fn from_world(p: Vec3) -> Self {
-        Self { x: p.y, y: p.x, z: p.z }
+        Self { x: p.x, y: p.y, z: p.z }
     }
 
-    /// Convert to CADCraft world coordinates (`x = East, y = North, z = Elevation`).
+    /// Convert to [`Vec3`].
     pub const fn to_world(self) -> Vec3 {
-        Vec3::new(self.y, self.x, self.z)
+        Vec3::new(self.x, self.y, self.z)
     }
 }
 
-/// A reference line defined by two surveying points `p1` (start) and `p2` (end).
+/// A reference line defined by two points `p1` (start) and `p2` (end).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Baseline {
     pub p1: SurveyPoint,
     pub p2: SurveyPoint,
 }
 
-/// Editable / lockable calculation parameter in baseline and polar surveying.
+/// Editable / lockable calculation parameter in baseline and polar calculation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SurveyParam {
-    /// Longitudinal station distance along `P1 -> P2`.
+    /// Longitudinal distance along `P1 -> P2`.
     A,
     /// Perpendicular offset from `P1 -> P2` (`-` left, `+` right).
     B,
@@ -54,11 +52,11 @@ pub enum SurveyParam {
     Dist2d,
     /// 3D slope distance from `P1`.
     Dist3d,
-    /// Azimuth from `P1` in degrees (`[0, 360)` clockwise from North).
+    /// XY angle from `P1` in degrees (`[0, 360)` counter-clockwise from `+X`).
     AzimuthDeg,
-    /// Azimuth from `P1` in gons (`[0, 400)` clockwise from North).
+    /// XY angle from `P1` in gons (`[0, 400)` counter-clockwise from `+X`).
     AzimuthGon,
-    /// Signed angle relative to `P1 -> P2` in degrees (`(-180, 180]`, `+` right).
+    /// Signed angle relative to `P1 -> P2` in degrees (`(-180, 180]`, `+` left / CCW).
     RelAngleDeg,
     /// Grade from `P1` in percent (`dz / dist_2d * 100`).
     SlopePct,
@@ -84,11 +82,11 @@ pub struct SurveyResult {
     pub dist_2d: f64,
     /// 3D slope distance from `P1` to `P`.
     pub dist_3d: f64,
-    /// Azimuth from `P1` to `P` in degrees (`[0, 360)` clockwise from North).
+    /// XY angle from `P1` to `P` in degrees (`[0, 360)` counter-clockwise from `+X`).
     pub azimuth_deg: f64,
-    /// Azimuth from `P1` to `P` in gons (`[0, 400)` clockwise from North).
+    /// XY angle from `P1` to `P` in gons (`[0, 400)` counter-clockwise from `+X`).
     pub azimuth_gon: f64,
-    /// Signed angle relative to `P1 -> P2` in degrees (`(-180, 180]`, `+` right).
+    /// Signed angle relative to `P1 -> P2` in degrees (`(-180, 180]`, `+` left / CCW).
     pub rel_angle_deg: f64,
     /// Slope from `P1` to `P` in percent.
     pub slope_pct: f64,
@@ -125,7 +123,7 @@ impl Baseline {
         (dx * dx + dy * dy + dz * dz).sqrt()
     }
 
-    /// Azimuth of `P1 -> P2` in radians `[0, 2π)` clockwise from North (`+x`).
+    /// XY angle of `P1 -> P2` in radians `[0, 2π)` counter-clockwise from `+X`.
     /// Returns `None` if `P1` and `P2` coincide in plan.
     pub fn azimuth_rad(&self) -> Option<f64> {
         let dx = self.p2.x - self.p1.x;
@@ -136,12 +134,12 @@ impl Baseline {
         Some(norm_angle(dy.atan2(dx)))
     }
 
-    /// Azimuth of `P1 -> P2` in degrees `[0, 360)`.
+    /// XY angle of `P1 -> P2` in degrees `[0, 360)`.
     pub fn azimuth_deg(&self) -> Option<f64> {
         self.azimuth_rad().map(f64::to_degrees)
     }
 
-    /// Azimuth of `P1 -> P2` in gons `[0, 400)`.
+    /// XY angle of `P1 -> P2` in gons `[0, 400)`.
     pub fn azimuth_gon(&self) -> Option<f64> {
         self.azimuth_deg().map(|d| d * 400.0 / 360.0)
     }
@@ -169,18 +167,19 @@ impl Baseline {
         ))
     }
 
-    /// Compute orthogonal (`A`, `B`, `dZ`) and polar (`D2D`, `D3D`, `Az`, `slope`) parameters
+    /// Compute orthogonal (`A`, `B`, `dZ`) and polar (`D2D`, `D3D`, `Angle`, `slope`) parameters
     /// for `point`. Returns `None` if `P1` and `P2` coincide in plan.
     pub fn measure(&self, point: SurveyPoint, a_tolerance: f64) -> Option<SurveyResult> {
-        let az = self.azimuth_rad()?;
+        let ang = self.azimuth_rad()?;
         let len = self.length_2d();
-        let (sin_az, cos_az) = az.sin_cos();
+        let (sin_a, cos_a) = ang.sin_cos();
 
         let dx = point.x - self.p1.x;
         let dy = point.y - self.p1.y;
 
-        let a = dx * cos_az + dy * sin_az;
-        let b = -dx * sin_az + dy * cos_az;
+        // Along P1->P2: u = (cos_a, sin_a); right-hand normal: n_right = (sin_a, -cos_a)
+        let a = dx * cos_a + dy * sin_a;
+        let b = dx * sin_a - dy * cos_a;
 
         let dz_p1 = point.z - self.p1.z;
         let z_line = self.p1.z + (self.p2.z - self.p1.z) * (a / len);
@@ -190,11 +189,11 @@ impl Baseline {
         let dist_3d = (dx * dx + dy * dy + dz_p1 * dz_p1).sqrt();
 
         let (azimuth_deg, rel_angle_deg) = if dist_2d <= EPS {
-            (az.to_degrees(), 0.0)
+            (ang.to_degrees(), 0.0)
         } else {
-            let pt_az = norm_angle(dy.atan2(dx));
-            let rel = signed_angle_rad(pt_az - az).to_degrees();
-            (pt_az.to_degrees(), rel)
+            let pt_ang = norm_angle(dy.atan2(dx));
+            let rel = signed_angle_rad(pt_ang - ang).to_degrees();
+            (pt_ang.to_degrees(), rel)
         };
         let azimuth_gon = azimuth_deg * 400.0 / 360.0;
         let slope_pct = if dist_2d > EPS { dz_p1 / dist_2d * 100.0 } else { 0.0 };
@@ -226,28 +225,28 @@ impl Baseline {
         })
     }
 
-    /// Compute a surveying point from orthogonal `(a, b, z)`.
+    /// Compute a point from orthogonal `(a, b, z)`.
     pub fn from_rect(&self, a: f64, b: f64, z: f64) -> Option<SurveyPoint> {
-        let az = self.azimuth_rad()?;
-        let (sin_az, cos_az) = az.sin_cos();
+        let ang = self.azimuth_rad()?;
+        let (sin_a, cos_a) = ang.sin_cos();
         Some(SurveyPoint::new(
-            self.p1.x + a * cos_az - b * sin_az,
-            self.p1.y + a * sin_az + b * cos_az,
+            self.p1.x + a * cos_a + b * sin_a,
+            self.p1.y + a * sin_a - b * cos_a,
             z,
         ))
     }
 
-    /// Compute a surveying point from polar `(azimuth_deg, dist_2d, z)` relative to `P1`.
-    pub fn from_polar_deg(&self, azimuth_deg: f64, dist_2d: f64, z: f64) -> SurveyPoint {
-        let (sin_az, cos_az) = azimuth_deg.to_radians().sin_cos();
+    /// Compute a point from polar `(angle_deg, dist_2d, z)` relative to `P1`.
+    pub fn from_polar_deg(&self, angle_deg: f64, dist_2d: f64, z: f64) -> SurveyPoint {
+        let (sin_a, cos_a) = angle_deg.to_radians().sin_cos();
         SurveyPoint::new(
-            self.p1.x + dist_2d * cos_az,
-            self.p1.y + dist_2d * sin_az,
+            self.p1.x + dist_2d * cos_a,
+            self.p1.y + dist_2d * sin_a,
             z,
         )
     }
 
-    /// Compute a surveying point by editing one parameter on `current`, optionally keeping `Z`
+    /// Compute a point by editing one parameter on `current`, optionally keeping `Z`
     /// locked (`lock_z`) and/or keeping one other parameter locked (`locked`).
     pub fn apply_edit(
         &self,
@@ -258,7 +257,7 @@ impl Baseline {
         a_tolerance: f64,
     ) -> Result<SurveyResult, &'static str> {
         let prev = self.measure(current, a_tolerance).ok_or("Baseline points P1 and P2 coincide in plan")?;
-        let base_az = self.azimuth_deg().ok_or("Baseline points P1 and P2 coincide in plan")?;
+        let base_ang = self.azimuth_deg().ok_or("Baseline points P1 and P2 coincide in plan")?;
 
         let (param, value) = edit;
         if !value.is_finite() {
@@ -287,7 +286,7 @@ impl Baseline {
             }
             SurveyParam::AzimuthDeg => self.from_polar_deg(value, prev.dist_2d, current.z),
             SurveyParam::AzimuthGon => self.from_polar_deg(value * 360.0 / 400.0, prev.dist_2d, current.z),
-            SurveyParam::RelAngleDeg => self.from_polar_deg(base_az + value, prev.dist_2d, current.z),
+            SurveyParam::RelAngleDeg => self.from_polar_deg(base_ang + value, prev.dist_2d, current.z),
             SurveyParam::SlopePct => {
                 let z = self.p1.z + prev.dist_2d * value / 100.0;
                 SurveyPoint::new(current.x, current.y, z)
@@ -307,7 +306,7 @@ impl Baseline {
             && lock_param != param
         {
             let mid = self.measure(next, a_tolerance).ok_or("Invalid baseline")?;
-            next = apply_locked_param(self, base_az, prev, mid, lock_param)?;
+            next = apply_locked_param(self, base_ang, prev, mid, lock_param)?;
             if let Some(z_val) = lock_z {
                 next.z = z_val;
             }
@@ -319,7 +318,7 @@ impl Baseline {
 
 fn apply_locked_param(
     baseline: &Baseline,
-    base_az: f64,
+    base_ang: f64,
     prev: SurveyResult,
     mid: SurveyResult,
     lock_param: SurveyParam,
@@ -329,7 +328,7 @@ fn apply_locked_param(
             let rel_rad = mid.rel_angle_deg.to_radians();
             let cos_r = rel_rad.cos();
             if cos_r.abs() > EPS && (mid.b - prev.b).abs() > EPS {
-                let b = prev.a * rel_rad.tan();
+                let b = -prev.a * rel_rad.tan();
                 baseline.from_rect(prev.a, b, mid.point.z).ok_or("Invalid baseline")
             } else {
                 baseline.from_rect(prev.a, mid.b, mid.point.z).ok_or("Invalid baseline")
@@ -339,7 +338,7 @@ fn apply_locked_param(
             let rel_rad = mid.rel_angle_deg.to_radians();
             let sin_r = rel_rad.sin();
             if sin_r.abs() > EPS && (mid.a - prev.a).abs() > EPS {
-                let a = prev.b / rel_rad.tan();
+                let a = -prev.b / rel_rad.tan();
                 baseline.from_rect(a, prev.b, mid.point.z).ok_or("Invalid baseline")
             } else {
                 baseline.from_rect(mid.a, prev.b, mid.point.z).ok_or("Invalid baseline")
@@ -356,7 +355,7 @@ fn apply_locked_param(
         }
         SurveyParam::AzimuthDeg => Ok(baseline.from_polar_deg(prev.azimuth_deg, mid.dist_2d, mid.point.z)),
         SurveyParam::AzimuthGon => Ok(baseline.from_polar_deg(prev.azimuth_gon * 360.0 / 400.0, mid.dist_2d, mid.point.z)),
-        SurveyParam::RelAngleDeg => Ok(baseline.from_polar_deg(base_az + prev.rel_angle_deg, mid.dist_2d, mid.point.z)),
+        SurveyParam::RelAngleDeg => Ok(baseline.from_polar_deg(base_ang + prev.rel_angle_deg, mid.dist_2d, mid.point.z)),
         SurveyParam::SlopePct => {
             let z = baseline.p1.z + mid.dist_2d * prev.slope_pct / 100.0;
             Ok(SurveyPoint::new(mid.point.x, mid.point.y, z))
@@ -388,14 +387,14 @@ mod tests {
 
     #[test]
     fn forward_and_inverse_orthogonal_east_baseline() {
-        // Baseline from (N=100, E=200, Z=10) heading due East (Az = 90 deg) for 50 m.
-        let base = Baseline::new(SurveyPoint::new(100.0, 200.0, 10.0), SurveyPoint::new(100.0, 250.0, 12.0));
+        // Baseline from (X=200, Y=100, Z=10) heading along +X (angle = 0 deg) for 50 m.
+        let base = Baseline::new(SurveyPoint::new(200.0, 100.0, 10.0), SurveyPoint::new(250.0, 100.0, 12.0));
         assert!(approx(base.length_2d(), 50.0));
-        assert!(base.azimuth_deg().is_some_and(|az| approx(az, 90.0)));
-        assert!(base.azimuth_gon().is_some_and(|az| approx(az, 100.0)));
+        assert!(base.azimuth_deg().is_some_and(|az| approx(az, 0.0)));
+        assert!(base.azimuth_gon().is_some_and(|az| approx(az, 0.0)));
 
-        // Point 20 m along the line and 5 m to the right (South: N = 95, E = 220, Z = 11.5).
-        let pt = SurveyPoint::new(95.0, 220.0, 11.5);
+        // Point 20 m along the line and 5 m to the right (Y = 95, X = 220, Z = 11.5).
+        let pt = SurveyPoint::new(220.0, 95.0, 11.5);
         let res = base.measure(pt, 0.0);
         assert!(res.is_some());
         if let Some(r) = res {
@@ -424,8 +423,8 @@ mod tests {
 
     #[test]
     fn apply_edit_with_locked_z_and_locked_param() {
-        let base = Baseline::new(SurveyPoint::new(0.0, 0.0, 10.0), SurveyPoint::new(100.0, 0.0, 10.0));
-        let start = SurveyPoint::new(20.0, 10.0, 15.0);
+        let base = Baseline::new(SurveyPoint::new(0.0, 0.0, 10.0), SurveyPoint::new(0.0, 100.0, 10.0));
+        let start = SurveyPoint::new(10.0, 20.0, 15.0);
 
         // Edit B to 20.0 while Z is locked to 15.0 and Dist2d is locked
         let prev_d2d = 20.0_f64.hypot(10.0);
@@ -439,10 +438,10 @@ mod tests {
 
     #[test]
     fn world_coordinate_round_trip() {
-        let w = Vec3::new(500.0, 6800.0, 42.5); // East=500, North=6800
+        let w = Vec3::new(500.0, 6800.0, 42.5);
         let sp = SurveyPoint::from_world(w);
-        assert!(approx(sp.x, 6800.0));
-        assert!(approx(sp.y, 500.0));
+        assert!(approx(sp.x, 500.0));
+        assert!(approx(sp.y, 6800.0));
         assert!(approx(sp.z, 42.5));
         assert_eq!(sp.to_world(), w);
     }

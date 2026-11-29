@@ -56,6 +56,7 @@ mod cloud_gpu;
 pub mod dyngrips;
 pub mod dyninput;
 mod earthwork;
+mod survey_calc;
 pub mod gpu;
 pub mod grip_dyn;
 pub mod i18n;
@@ -407,6 +408,7 @@ pub struct CadApp {
     /// The Write Block dialog ([`wblock`]).
     pub wblock: wblock::State,
     earthwork: Option<earthwork::State>,
+    survey_calc: Option<survey_calc::State>,
     junction: Option<junction::State>,
     terrain_display_focus: bool,
     surface_editor: surface_editor::State,
@@ -484,6 +486,7 @@ impl CadApp {
             bedit: bedit::State::default(),
             wblock: wblock::State::default(),
             earthwork: None,
+            survey_calc: None,
             junction: None,
             terrain_display_focus: false,
             surface_editor: surface_editor::State::default(),
