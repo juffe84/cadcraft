@@ -282,6 +282,7 @@ mod tests {
                 thickness: 0.0,
                 inherit: false,
                 rules: vec![Rule {
+                    source_normal: false,
                     number: 2,
                     from: 1,
                     from_layer: None,

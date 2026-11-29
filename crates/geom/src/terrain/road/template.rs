@@ -16,6 +16,7 @@ pub struct Rule<'a> {
     pub from_reference: Option<ReferencePoint>,
     pub stations: Option<[f64; 2]>,
     pub offset: f64,
+    pub source_normal: bool,
     pub height: f64,
     pub crossfall: [f64; 2],
     pub crossfall_stations: Option<[f64; 2]>,
@@ -462,6 +463,42 @@ pub struct Sampler<'a> {
     layers: Vec<PreparedLayer<'a>>,
     references: Vec<ReferenceQuery<'a>>,
     mesh_rules: BTreeSet<(usize, u32)>,
+    source_normals: bool,
+}
+
+struct NearbySection {
+    frame: [Vec3; 2],
+    rows: Vec<Row>,
+    references: BTreeMap<u32, SectionReference>,
+}
+
+impl NearbySection {
+    fn source(&self, rule: &Rule<'_>, layer: usize) -> Option<Vec2> {
+        let offset = if let Some(part) = rule.from_reference {
+            self.references.get(&rule.from)?.point(part)?.x
+        } else {
+            self.rows.get(rule.from_layer.unwrap_or(layer))?.nodes.get(&rule.from)?.offset
+        };
+        Some(self.frame[0].xy() - self.frame[1].xy() * offset)
+    }
+}
+
+fn section_offset(
+    rule: &Rule<'_>,
+    layer: usize,
+    source_offset: f64,
+    [center, normal]: [Vec3; 2],
+    nearby: Option<&[Option<NearbySection>; 2]>,
+    width: f64,
+) -> Option<(f64, f64)> {
+    let Some(nearby) = nearby.filter(|_| rule.source_normal && width != 0.0) else { return Some((width, width.abs())) };
+    let source = center.xy() - normal.xy() * source_offset;
+    let [before, after] = nearby.each_ref().map(|section| section.as_ref().and_then(|section| section.source(rule, layer)));
+    let tangent = (after.unwrap_or(source) - before.unwrap_or(source)).normalized();
+    // Intersect the source's parallel offset with the alignment's section plane in XY.
+    // Nearly parallel section and source lines would put the intersection unreasonably far away.
+    let projection = tangent.perp().dot(normal.xy()).abs();
+    (projection > 0.05).then(|| (width / projection, width.abs()))
 }
 
 #[derive(Default)]
@@ -888,7 +925,8 @@ impl<'a> Sampler<'a> {
         };
         let normals = (0..axis.len()).map(|index| vertex_normal(axis, index, sampled_alignment)).collect();
         let mesh_rules = required_rules(&layers);
-        Self { axis, normals, limits, interval, centerline_number, crossfall, widths, layers, references: Vec::new(), mesh_rules }
+        let source_normals = layers.iter().flat_map(|layer| &layer.rules).any(|prepared| prepared.rule.source_normal);
+        Self { axis, normals, limits, interval, centerline_number, crossfall, widths, layers, references: Vec::new(), mesh_rules, source_normals }
             .with_references(references)
     }
 
@@ -987,6 +1025,33 @@ impl<'a> Sampler<'a> {
         normal: Vec3,
         references: &BTreeMap<u32, SectionReference>,
         purpose: RowPurpose,
+    ) -> Result<Vec<Row>, String> {
+        let nearby = self.source_normals.then(|| self.nearby_sections(station, scope, purpose));
+        self.evaluate_rows([station, scope], [center, normal], references, purpose, nearby.as_ref())
+    }
+
+    fn nearby_sections(&self, station: f64, scope: f64, purpose: RowPurpose) -> [Option<NearbySection>; 2] {
+        // Estimate the source tangent from its ordinary section geometry without recursively sampling offsets.
+        let step = (self.interval * 0.1).clamp(0.02, 0.25);
+        [station - step, station + step].map(|at| {
+            let at = at.clamp(self.limits[0], self.limits[1]);
+            if at == station {
+                return None;
+            }
+            let frame = self.frame(at);
+            let references = self.reference_hits(frame[0], frame[1], purpose == RowPurpose::Section);
+            let rows = self.evaluate_rows([at, scope], frame, &references, purpose, None).ok()?;
+            Some(NearbySection { frame, rows, references })
+        })
+    }
+
+    fn evaluate_rows(
+        &self,
+        [station, scope]: [f64; 2],
+        [center, normal]: [Vec3; 2],
+        references: &BTreeMap<u32, SectionReference>,
+        purpose: RowPurpose,
+        nearby: Option<&[Option<NearbySection>; 2]>,
     ) -> Result<Vec<Row>, String> {
         let mut result: Vec<Row> = Vec::with_capacity(self.layers.len());
         let mut tapered = Vec::new();
@@ -1198,7 +1263,8 @@ impl<'a> Sampler<'a> {
                 } else {
                     Some(rule.fixed_offset_at(station, self.limits))
                 };
-                let Some(offset) = offset else {
+                let Some((offset, width)) = offset.and_then(|offset| section_offset(rule, layer_index, source.x, [center, normal], nearby, offset))
+                else {
                     row.clipped.insert(rule.number);
                     continue;
                 };
@@ -1207,7 +1273,7 @@ impl<'a> Sampler<'a> {
                     .map(|(_, rule)| *rule)
                     .or_else(|| rule.crossfall_stations.is_none_or(|[a, b]| a <= scope && scope <= b).then_some(rule))
                     .map_or(0.0, |rule| rule.crossfall_at(station, self.limits));
-                let elevation = source.y + rule.height + grade * offset.abs() / 100.0;
+                let elevation = source.y + rule.height + grade * width / 100.0;
                 row.nodes.insert(rule.number, SectionNode { number: rule.number, offset: source.x + offset, elevation, helper: rule.helper });
             }
             row.keep_axis_as_reference(self.centerline_number, layer_index);

@@ -188,6 +188,9 @@ pub struct SectionRule {
     /// Relative horizontal offset, or the search side for an edge. Zero detects the edge side.
     #[serde(default)]
     pub offset: f64,
+    /// Measure a fixed width perpendicular to the source string in plan.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub source_normal: bool,
     #[serde(default)]
     pub height: f64,
     #[serde(default)]

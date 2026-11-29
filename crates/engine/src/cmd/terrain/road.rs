@@ -35,7 +35,7 @@ mod instructions;
 pub(super) fn specs() -> [CommandSpec; 10] {
     [
         CommandSpec::new(BUILD, "Build Road Surfaces", build).enabled(super::model_space)
-            .params("{name, axis: handle, range: [from,to], interval, centerlineNumber?, left:{width,edges?}, right:{width,edges?}, crossfall:[{station,left,right}], top?:{inherit,rules?}, layers?:[{name,thickness,template?}], references?:[{number,handle,mode?: auto, plan or elevation,pipe?:{diameter,level: invert or crown}}]}. Set edgeReference to a reference number to take only its horizontal offset. maxWidth optionally limits that distance and supplies the width when the reference is out of reach, with a negative offset for left or positive for right. For fixed offsets, endWidth optionally tapers from the signed start offset to a nonnegative end width over the instruction stations. Set fromReference to line, leftEdge, rightEdge, crown or invert to use reference number from. An extension takes through or grade (%) and target:[first,last] with targetLayer?, optional alternativeTargets:[{points:[first,last],layer?:name}] tried in order, or grade with targetLayer and targetSide (left or right). An extension with alternatives stops where all listed segments are outside their active ranges. Set connection:{number,from,fromLayer?,fromReference?} to add a second endpoint to a straight section connection. construction supports slopeToHeight (grade, height, side), intersectSlopes (other, otherLayer?, otherReference?, firstGrade, secondGrade), and catchSlope (targetLayer, side, cut?, fill?, ditch?:{number,width}). Set helper:true to leave a point out of the surface. Set crossfallStations:[from,to] to limit an instruction's crossfall independently of its geometry. A crossfallOnly:true row with number, from:0, crossfall:[start,end] and optional stations overrides the crossfall of a defined line."),
+            .params("{name, axis: handle, range: [from,to], interval, centerlineNumber?, left:{width,edges?}, right:{width,edges?}, crossfall:[{station,left,right}], top?:{inherit,rules?}, layers?:[{name,thickness,template?}], references?:[{number,handle,mode?: auto, plan or elevation,pipe?:{diameter,level: invert or crown}}]}. Set edgeReference to a reference number to take only its horizontal offset. maxWidth optionally limits that distance and supplies the width when the reference is out of reach, with a negative offset for left or positive for right. Set sourceNormal:true to measure a fixed offset perpendicular to its source line. For fixed offsets, endWidth optionally tapers from the signed start offset to a nonnegative end width over the instruction stations. Set fromReference to line, leftEdge, rightEdge, crown or invert to use reference number from. An extension takes through or grade (%) and target:[first,last] with targetLayer?, optional alternativeTargets:[{points:[first,last],layer?:name}] tried in order, or grade with targetLayer and targetSide (left or right). An extension with alternatives stops where all listed segments are outside their active ranges. Set connection:{number,from,fromLayer?,fromReference?} to add a second endpoint to a straight section connection. construction supports slopeToHeight (grade, height, side), intersectSlopes (other, otherLayer?, otherReference?, firstGrade, secondGrade), and catchSlope (targetLayer, side, cut?, fill?, ditch?:{number,width}). Set helper:true to leave a point out of the surface. Set crossfallStations:[from,to] to limit an instruction's crossfall independently of its geometry. A crossfallOnly:true row with number, from:0, crossfall:[start,end] and optional stations overrides the crossfall of a defined line."),
         CommandSpec::new("tin.road.list", "List Road Designs", list).enabled(super::model_space).noundo(),
         CommandSpec::new("tin.road.get", "Read Road Design", get).enabled(super::model_space).noundo().params("{name: road design group}"),
         CommandSpec::new("tin.road.section", "Road Cross Section", preview).enabled(super::model_space).noundo()
@@ -422,6 +422,16 @@ fn with_sampler<T>(doc: &Drawing, design: &Design, run: impl FnOnce(&Sampler<'_>
     for &(name, thickness, layer) in &settings {
         let mut rules = Vec::new();
         for rule in &layer.rules {
+            if rule.source_normal
+                && (!rule.edges.is_empty()
+                    || rule.edge_reference.is_some()
+                    || rule.extension.is_some()
+                    || rule.connection.is_some()
+                    || rule.construction.is_some()
+                    || rule.crossfall_only)
+            {
+                return Err(reject("Perpendicular source width requires a fixed offset instruction."));
+            }
             match rule.offset_mode {
                 Some(road::SectionOffsetMode::Slope) if rule.height != 0.0 => {
                     return Err(reject(format!("Use an offset and height instruction to set the height difference for line {}.", rule.number)));
@@ -510,6 +520,7 @@ fn with_sampler<T>(doc: &Drawing, design: &Design, run: impl FnOnce(&Sampler<'_>
                 from_reference: rule.from_reference,
                 stations: rule.stations,
                 offset: rule.offset,
+                source_normal: rule.source_normal,
                 height: rule.height,
                 crossfall: rule.crossfall,
                 crossfall_stations: rule.crossfall_stations,
@@ -1002,6 +1013,33 @@ mod tests {
         assert_eq!(restored["references"][0]["handle"], reference["handle"]);
         assert!(session.doc().unwrap().groups.iter().all(|group| group.description != DESIGN_GROUP));
         assert!(Session::default().execute("tin.road.instructions.load", &json!({"path":path})).is_err());
+    }
+
+    #[test]
+    fn measures_a_fixed_grade_and_width_perpendicular_to_the_road_edge() {
+        let mut session = Session::default();
+        let axis = session.execute("3dpoly", &json!({"points":[[0,0,10],[20,0,10]]})).unwrap();
+        let edge = session.execute("line", &json!({"points":[[0,-3,10],[20,-23,10]]})).unwrap();
+        let mut design = json!({"name":"Ditch","axis":axis["handle"],"range":[0,20],"interval":2,"centerlineNumber":1,
+            "left":{"width":0},"right":{"width":0},"crossfall":[],"references":[{"number":4,"handle":edge["handles"][0]}],
+            "top":{"inherit":false,"rules":[{"number":2,"from":1,"edgeReference":4},
+                                               {"number":3,"from":2,"offset":1,"crossfall":[-50,-50],"sourceNormal":true}]}});
+        let point = |session: &mut Session, design: &Value, station| {
+            let section = session.execute("tin.road.section", &json!({"design":design,"station":station})).unwrap();
+            let nodes = section["layers"][0]["nodes"].as_array().unwrap();
+            let at = |number| nodes.iter().find(|node| node["number"] == number).unwrap();
+            (at(3)["offset"].as_f64().unwrap() - at(2)["offset"].as_f64().unwrap(), at(3)["elevation"].as_f64().unwrap())
+        };
+        for station in [0.0, 10.0, 20.0] {
+            let (section_width, elevation) = point(&mut session, &design, station);
+            assert!((section_width * std::f64::consts::FRAC_1_SQRT_2 - 1.0).abs() < 1e-8);
+            assert!((elevation - 9.5).abs() < 1e-8);
+        }
+        session.execute(BUILD, &design).unwrap();
+        let saved = session.execute("tin.road.get", &json!({"name":"Ditch"})).unwrap();
+        assert_eq!(saved["top"]["rules"][1]["sourceNormal"], true);
+        design["top"]["rules"][1].as_object_mut().unwrap().remove("sourceNormal");
+        assert!((point(&mut session, &design, 10.0).0 - 1.0).abs() < 1e-8);
     }
 
     #[test]

@@ -1,0 +1,1 @@
+Fixed road offsets can measure width and crossfall perpendicular to their source string in plan. The source direction is estimated from neighboring sections before applying these offsets. The offset is omitted at stations where the section is nearly parallel to the source string. The option is stored with the instruction.

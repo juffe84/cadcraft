@@ -215,6 +215,7 @@ struct Draft {
     start: String,
     end: String,
     offset: String,
+    source_normal: bool,
     height: String,
     start_grade: String,
     end_grade: String,
@@ -286,6 +287,7 @@ impl Draft {
             from_reference: self.from_reference.filter(|_| !self.crossfall_only),
             stations,
             offset: 0.0,
+            source_normal: false,
             height: 0.0,
             crossfall: [0.0; 2],
             crossfall_stations: None,
@@ -337,6 +339,7 @@ impl Draft {
             }
             rule.edges.clone_from(&self.edges);
             rule.edge_reference = self.edge_reference;
+            rule.source_normal = self.source_normal && self.edge_reference.is_none() && self.edges.is_empty();
             if self.edge_reference.is_none() && self.edges.is_empty() && !self.end_width.trim().is_empty() {
                 rule.end_width = Some(decimal(&self.end_width)?);
             }
@@ -361,6 +364,7 @@ impl Draft {
             start,
             end,
             offset: rule.offset.to_string(),
+            source_normal: rule.source_normal,
             height: rule.height.to_string(),
             start_grade: rule.crossfall[0].to_string(),
             end_grade: rule.crossfall[1].to_string(),
@@ -1645,6 +1649,11 @@ fn offset_fields(ui: &mut egui::Ui, draft: &mut Draft, earlier: &[&str], selecti
     ui.horizontal_wrapped(|ui| {
         if draft.edges.is_empty() && draft.edge_reference.is_none() {
             field(ui, "Offset (− Left, + Right)", &mut draft.offset);
+            let label = t("Perpendicular to Source Line");
+            let response = ui.checkbox(&mut draft.source_normal, label).on_hover_text(t(
+                "Measure width and crossfall from the source line at a right angle in plan. Very oblique sections may have no usable crossing.",
+            ));
+            record_widget(ui, &response, label, "checkbox", Some(draft.source_normal));
             field(ui, "End Width", &mut draft.end_width)
                 .on_hover_text(t("Optional. Taper from the start offset to this width over the instruction's station range."));
         } else {
