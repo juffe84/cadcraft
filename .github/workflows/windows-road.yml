@@ -1,0 +1,67 @@
+name: Road Windows build
+
+on:
+  push:
+    branches: [road]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: road-windows-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  windows-x64:
+    name: Windows x64
+    runs-on: windows-latest
+    timeout-minutes: 90
+    env:
+      CARGO_INCREMENTAL: '0'
+      CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: '-C target-feature=+crt-static'
+      CADCRAFT_REQUIRE_WINRES: '1'
+      CADCRAFT_BUILD_SHA: ${{ github.sha }}
+      CRAFT_FONTS_DIR: ${{ github.workspace }}/craft-fonts
+      CRAFT_FONTS_REQUIRED: '1'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: storytold/craft-common-actions/actions/checkout-craft-fonts@main
+        with:
+          ref: b076417b5880bd4154bd22f00695b1d28c6bea83
+      - uses: storytold/craft-common-actions/actions/checkout-craft-i18n@main
+      - id: rust
+        uses: storytold/craft-common-actions/actions/rust-channel@main
+        with:
+          targets: x86_64-pc-windows-msvc
+      - uses: step-security/dtolnay-rust-toolchain@8dd607977d06adf4ed49b190381e74c17a9dd25f # v1.0.0
+        with:
+          toolchain: ${{ steps.rust.outputs.toolchain }}
+          targets: ${{ steps.rust.outputs.targets }}
+          components: ${{ steps.rust.outputs.components }}
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: road-windows-x64
+      - name: Build CADCraft and CLI
+        run: cargo build --release --locked --target x86_64-pc-windows-msvc -p cadcraft -p cadcraft-cli
+      - name: Verify and stage the Windows build
+        shell: pwsh
+        run: |
+          $bin = 'target/x86_64-pc-windows-msvc/release'
+          & "$bin/cadcraft-cli.exe" --version
+          if ($LASTEXITCODE -ne 0) { throw 'CADCraft CLI failed to start' }
+          $stage = New-Item -ItemType Directory -Force -Path 'dist/road-windows-x64'
+          Copy-Item -LiteralPath "$bin/cadcraft.exe", "$bin/cadcraft-cli.exe", 'LICENSE-APACHE', 'LICENSE-MIT', 'NOTICE', 'ATTRIBUTION.md' -Destination $stage.FullName
+          foreach ($family in Get-ChildItem -LiteralPath "$env:CRAFT_FONTS_DIR/fonts" -Directory) {
+            $license = Join-Path $family.FullName 'OFL.txt'
+            if (Test-Path -LiteralPath $license) {
+              Copy-Item -LiteralPath $license -Destination (Join-Path $stage.FullName "OFL-$($family.Name).txt")
+            }
+          }
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: cadcraft-road-windows-x64-${{ github.run_number }}
+          path: dist/road-windows-x64/
+          if-no-files-found: error
+          retention-days: 30
