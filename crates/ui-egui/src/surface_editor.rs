@@ -177,6 +177,7 @@ pub(crate) fn dialog(app: &mut CadApp, ctx: &egui::Context, open: &mut bool) {
     let mut cancel = false;
     let mut finish = false;
     let mut clear = false;
+    let mut elevation_mode = None;
     let mut export = None;
     let mut editable_copy = false;
     let mut visibility = None;
@@ -286,6 +287,22 @@ pub(crate) fn dialog(app: &mut CadApp, ctx: &egui::Context, open: &mut bool) {
             if active_tool && let Some(prompt) = app.session.current_prompt() {
                 ui.separator();
                 ui.label(t(&prompt.message));
+                if app.session.running.as_ref().is_some_and(|run| run.id == DRAW_SOURCE) {
+                    let mut extrapolate = prompt.keywords.iter().any(|keyword| keyword == "Level");
+                    let label = t("Extrapolate Elevation");
+                    let toggle = ui.checkbox(&mut extrapolate, label).on_hover_text(t(
+                        "Continue the slope of the previous two points using horizontal distance. Typed elevations and snapped heights take precedence.",
+                    ));
+                    crate::control::record_widget(ui, &toggle, label, "checkbox", Some(extrapolate));
+                    if toggle.changed() {
+                        elevation_mode = Some(if extrapolate { "Extrapolate" } else { "Level" });
+                    }
+                    if prompt.elevation_grade.is_some() {
+                        ui.label(t("The next elevation continues the previous segment's slope."));
+                    } else if extrapolate {
+                        ui.label(t("Specify two points with elevations to establish the slope."));
+                    }
+                }
                 ui.horizontal_wrapped(|ui| {
                     if active_fence {
                         finish = ui.add_enabled(prompt.base.is_some(), egui::Button::new(t("Apply Line"))).clicked();
@@ -338,6 +355,13 @@ pub(crate) fn dialog(app: &mut CadApp, ctx: &egui::Context, open: &mut bool) {
     if clear {
         let _ = app.session.input(cadcraft_engine::Input::Keyword("Clear".into()));
     }
+    if let Some(keyword) = elevation_mode {
+        if let Err(error) = app.session.input(cadcraft_engine::Input::Keyword(keyword.into())) {
+            app.set_status(error.to_string());
+        } else if let Some(message) = app.session.log.last().cloned() {
+            app.set_status(t(&message));
+        }
+    }
     if cancel {
         app.session.cancel();
         state.focus_surface = true;
@@ -355,6 +379,44 @@ pub(crate) fn dialog(app: &mut CadApp, ctx: &egui::Context, open: &mut bool) {
 mod tests {
     use super::*;
     use egui_kittest::kittest::Queryable;
+
+    #[test]
+    fn source_elevation_extrapolation_can_be_toggled_with_the_keyboard() {
+        let mut session = cadcraft_engine::Session::new();
+        let line = session.execute("3dpoly", &json!({"points":[[0,0,100],[10,0,101],[10,10,101]],"closed":true})).unwrap();
+        session.execute("tin.link", &json!({"name":"Site","handles":[line["handle"]]})).unwrap();
+        let mut app = CadApp::new(session, Default::default());
+        app.start(COMMAND);
+        let mut h = egui_kittest::Harness::builder()
+            .with_size(egui::vec2(1000.0, 800.0))
+            .build_ui_state(|ui, app: &mut CadApp| crate::dialogs::show(app, ui.ctx()), app);
+        h.run_steps(3);
+        assert!(h.query_by_label("Delete Source Line").is_some());
+        h.get_by_label("Draw Source Line").click();
+        h.run_steps(3);
+        for point in ["#0,0,100", "#10,0,101"] {
+            h.state_mut().session.cmdline(point).unwrap();
+        }
+        h.run_steps(3);
+        h.get_by_label("Extrapolate Elevation").focus();
+        h.run();
+        assert!(h.get_by_label("Extrapolate Elevation").is_focused());
+        assert!(h.state().session.current_prompt().unwrap().elevation_grade.is_some());
+        h.key_press(egui::Key::Space);
+        h.run_steps(3);
+        assert!(h.state().session.current_prompt().unwrap().elevation_grade.is_none());
+        h.key_press(egui::Key::Space);
+        h.run_steps(3);
+        assert!(h.get_by_label("Extrapolate Elevation").is_focused());
+        assert!(h.state().session.current_prompt().unwrap().elevation_grade.is_some());
+        h.state_mut().cmd.buffer = "15,0".into();
+        h.state_mut().canvas.cursor = Some(cadcraft_geom::Vec2::new(10.0, 0.0));
+        crate::cmdline::submit(h.state_mut());
+        assert!((h.state().session.last_point3().z - 101.5).abs() < 1e-9);
+        h.state_mut().cmd.buffer = "20,0,0".into();
+        crate::cmdline::submit(h.state_mut());
+        assert_eq!(h.state().session.last_point3().z, 0.0);
+    }
 
     #[test]
     fn sets_a_chain_elevation_and_previews_a_grade_to_a_different_surface() {

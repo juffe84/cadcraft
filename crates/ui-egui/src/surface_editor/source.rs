@@ -271,16 +271,22 @@ impl SourceControls {
                     return;
                 }
             }
-            let label = t("Delete Source Line");
-            let delete = ui.add_enabled(paths_enabled && !self.segments.inserting(), egui::Button::new(label));
-            crate::control::record_widget(ui, &delete, label, "button", None);
-            if delete.clicked() && app.run("tin.source.delete", json!({"group":group, "handle":segment.handle})).is_ok() {
-                self.stop();
-                ui.ctx().request_repaint();
-                return;
-            }
         } else {
             self.chain.cancel();
+        }
+        let label = t("Delete Source Line");
+        let delete = ui
+            .add_enabled(paths_enabled && !self.segments.inserting() && self.segments.selection().is_some(), egui::Button::new(label))
+            .on_hover_text(t("Select a source point or segment, then delete its entire source line. Undo restores the line and surface."));
+        crate::control::record_widget(ui, &delete, label, "button", None);
+        if delete.clicked()
+            && let Some(segment) = self.segments.selection()
+            && app.run("tin.source.delete", json!({"group":group, "handle":segment.handle})).is_ok()
+        {
+            self.stop();
+            app.set_status(t("Source line deleted."));
+            ui.ctx().request_repaint();
+            return;
         }
         if self.draft.is_none() && !self.segments.inserting() {
             ui.label(t("Click a source point, its elevation label, or a segment."));

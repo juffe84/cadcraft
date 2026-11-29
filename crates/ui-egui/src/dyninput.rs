@@ -191,6 +191,12 @@ pub fn resolve_xyz(entry: &Entry<'_>, frame: &Frame, cursor: Vec3, complete: boo
     point.is_finite().then_some(point)
 }
 
+/// Recompute an implicit height after typed X/Y fields move the pointer position.
+pub(crate) fn resolve_draft_xyz(session: &cadcraft_engine::Session, entry: &Entry<'_>, frame: &Frame, cursor: Vec3, complete: bool) -> Option<Vec3> {
+    let point = resolve_xyz(entry, frame, cursor, complete)?;
+    Some(if entry.third_value().is_some() { point } else { session.default_draft_elevation(point) })
+}
+
 pub fn is_spatial(text: &str, frame: &Frame) -> bool {
     parse(text, frame).is_some_and(|entry| entry.has_z(frame))
 }

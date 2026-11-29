@@ -175,7 +175,7 @@ pub(super) fn draw(
     let Some(mut hit) = point_at(app, frame, model, clouds, at, shift) else { return };
     if let Some(f) = crate::cmdline::dyn_frame(app)
         && let Some(e) = crate::dyninput::parse(&app.cmd.buffer, &f)
-        && let Some(point) = crate::dyninput::resolve_xyz(&e, &f, hit.position, false)
+        && let Some(point) = crate::dyninput::resolve_draft_xyz(&app.session, &e, &f, hit.position, false)
     {
         hit = DraftPoint { position: point, snap: None };
     }

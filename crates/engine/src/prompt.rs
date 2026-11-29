@@ -78,6 +78,9 @@ pub struct Prompt {
     /// Height of a spatial rubber-band origin.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub base_z: Option<f64>,
+    /// Rise per horizontal drawing unit for points without an explicit elevation.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub elevation_grade: Option<f64>,
     /// The command resolves deferred tangent/perpendicular snaps ([`Input::Deferred`]) at this
     /// prompt (a point with no base yet, e.g. the first point of a line). Elsewhere a deferred
     /// pick arrives as the plain point it was picked at.
@@ -194,6 +197,14 @@ impl Prompt {
         self.base = point.map(Vec3::xy);
         self.base_z = point.map(|p| p.z);
         self
+    }
+
+    /// Continue the base elevation at the given grade for a point without an explicit height.
+    pub fn default_elevation(&self, point: Vec3) -> Vec3 {
+        match (self.base, self.base_z, self.elevation_grade) {
+            (Some(base), Some(z), Some(grade)) => point.xy().to3(z + grade * base.dist(point.xy())),
+            _ => point,
+        }
     }
     /// The base is a window's first corner (the `corner` field).
     pub fn corner(mut self, p: Vec2) -> Self {

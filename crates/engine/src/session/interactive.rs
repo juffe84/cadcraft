@@ -244,7 +244,8 @@ impl Session {
         if let Some(reference) = self.spatial_draft_reference() {
             let frame = if explicit_z { self.ucs() } else { self.spatial_draft_ucs() };
             let z = if explicit_z { z } else { frame.to_ucs3(reference).z };
-            self.input_point3(frame.to_wcs3(xy.to3(z)))
+            let point = frame.to_wcs3(xy.to3(z));
+            self.input_point3(if explicit_z { point } else { self.default_draft_elevation(point) })
         } else {
             self.input(Input::Point(self.input_ucs().to_wcs(xy)))
         }
@@ -326,7 +327,12 @@ impl Session {
         let reference = self.spatial_draft_reference()?;
         let normal = self.spatial_draft_ucs().z();
         let height = if normal.z.abs() > 1e-9 { reference.z - (point - reference.xy()).dot(normal.xy()) / normal.z } else { reference.z };
-        Some(point.to3(height))
+        Some(self.default_draft_elevation(point.to3(height)))
+    }
+
+    /// Resolve an implicit elevation; callers with a typed Z or object snap keep that elevation.
+    pub fn default_draft_elevation(&self, point: Vec3) -> Vec3 {
+        self.current_prompt().map_or(point, |prompt| prompt.default_elevation(point))
     }
 
     fn orbit_default_height(&self) -> f64 {
@@ -366,7 +372,7 @@ impl Session {
             xy = crate::snap::iso::ortho(&settings, base, xy);
         }
         let p = xy.to3(point.z);
-        if tilted { frame.to_wcs3(p) } else { p }
+        self.default_draft_elevation(if tilted { frame.to_wcs3(p) } else { p })
     }
 
     pub(crate) fn place_on_drafting_plane(&self, entity: &mut EntityKind) {
