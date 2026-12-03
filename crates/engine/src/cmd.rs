@@ -21,7 +21,7 @@ mod griphot;
 pub(crate) mod groups;
 pub(crate) mod hatch;
 mod image;
-mod inquiry;
+pub(crate) mod inquiry;
 pub mod interface;
 mod layer;
 mod layout;
@@ -35,6 +35,7 @@ mod modify2;
 mod mtext_opts;
 mod overkill;
 mod pline_opts;
+pub mod plotstyle_folder;
 pub mod plotters;
 mod props;
 pub use blocks::library::{clear_library_cache, list_library, read_library_file};
@@ -306,7 +307,7 @@ pub fn point_value(v: &Value) -> Option<Vec2> {
 
 pub(crate) fn point3_value(v: &Value) -> Option<Vec3> {
     if let Some(s) = v.as_str().filter(|s| s.matches(',').count() == 2) {
-        return crate::prompt::parse_point3_in(s, Vec3::ZERO, crate::ucs::UcsFrame::WORLD);
+        return crate::prompt::parse_explicit_cartesian3(s, Vec3::ZERO, crate::ucs::UcsFrame::WORLD);
     }
     let xy = point_value(v)?;
     let z = v.get(2).or_else(|| v.get("z")).map_or(Some(0.0), Value::as_f64)?;

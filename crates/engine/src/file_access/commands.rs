@@ -7,6 +7,7 @@
 
 /// Commands that read or write files, each path held to the roots where the file is touched.
 pub const FILES: &[&str] = &[
+    "-hatch",
     "-linetype",
     "-plottermanager",
     "-wblock",
@@ -52,6 +53,8 @@ pub const FILES: &[&str] = &[
     "publish",
     "qsave",
     "recover",
+    "refclose",
+    "refedit",
     "reinit",
     "saveas",
     "script",
@@ -62,6 +65,7 @@ pub const FILES: &[&str] = &[
     "tin.road.instructions.load",
     "tin.road.instructions.save",
     "wblock",
+    "whohas",
     "xattach",
     "xbind",
     "xopen",
@@ -137,6 +141,8 @@ pub const NO_FILES: &[&str] = &[
     "close",
     "closeall",
     "document.switch",
+    "document.next",
+    "document.prev",
     "document.bytes",
     "u",
     "undo",
@@ -285,6 +291,7 @@ pub const NO_FILES: &[&str] = &[
     "gradient",
     "boundary",
     "region",
+    "hatch.capture",
     "hatchedit",
     "hatchgenerateboundary",
     "hatchpick",
@@ -312,9 +319,8 @@ pub const NO_FILES: &[&str] = &[
     "attdisp.normal",
     "attdisp.on",
     "attdisp.off",
-    "refedit",
+    "refedit.levels",
     "refset",
-    "refclose",
     "bedit",
     "bsave",
     "bsaveas",
@@ -571,9 +577,9 @@ mod tests {
     use std::collections::BTreeSet;
 
     /// Words in a command's parameter doc that usually name a file. In these commands they don't:
-    /// `array` and `arraypath` follow a path of objects, `blocks.reference.grips` reports a
-    /// direction, and `tin.road.build` takes its section template as inline data.
-    const NOT_FILES: &[&str] = &["array", "arraypath", "blocks.reference.grips", "tin.road.build"];
+    /// `array` and `arraypath` follow a path of objects, `refedit.levels` reports paths of nested
+    /// references, and `blocks.reference.grips` reports a direction. Road section templates are inline data.
+    const NOT_FILES: &[&str] = &["array", "arraypath", "refedit.levels", "blocks.reference.grips", "tin.road.build"];
 
     /// The words of a command's documentation, lower case.
     fn words(doc: &str) -> BTreeSet<String> {

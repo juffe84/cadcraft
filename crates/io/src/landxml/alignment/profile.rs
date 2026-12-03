@@ -214,6 +214,8 @@ pub(super) fn add_layout(drawing: &mut Drawing, title: &str, points: &[Vec2], un
             style: "Standard".into(),
             halign: Default::default(),
             valign: Default::default(),
+            backwards: false,
+            upside_down: false,
         })
     };
     let (left, bottom, width, height) = (42.0, 32.0, 225.0, 133.0);

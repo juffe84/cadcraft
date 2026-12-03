@@ -296,6 +296,8 @@ fn contours(s: &mut Session, p: &Value) -> Result<Value> {
                 style: style.clone(),
                 halign: Default::default(),
                 valign: Default::default(),
+                backwards: false,
+                upside_down: false,
             };
             labels.push(s.add_entity(EntityKind::Text(text))?);
         }

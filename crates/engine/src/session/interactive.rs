@@ -1,10 +1,9 @@
 use crate::{DisplayOnly, OrbitDraftPlane};
 use cadcraft_doc::EntityKind;
-use cadcraft_geom::Vec3;
 
 use super::{
     Arc, Bounds2, Drag, Drawing, EngineError, Entity, Handle, Input, Origin, PendingWindow, Prompt, Result, Running, Session, Snapshot, Step, Value,
-    Vec2, assoc, cmd, find_command, guard, pointmod, select, snap, sysvars,
+    Vec2, Vec3, assoc, cmd, find_command, guard, pointmod, select, snap, sysvars,
 };
 
 impl Session {
@@ -45,12 +44,15 @@ impl Session {
 
     /// Launch a non-nested interactive state machine through the standard command-start checks
     /// (`enabled`, `refused_in_editor`, `commands_started`, `last_command`, `Guarded`, `feed`).
+    /// As in [`Session::start`], the value of an expression the frames are working out answers
+    /// its prompt before the command it was typed in is cancelled for this one.
     pub(crate) fn launch_interactive(
         &mut self,
         id: &str,
         enabled: fn(&Session) -> std::result::Result<(), String>,
         machine: Box<dyn crate::Interactive>,
     ) -> Result<()> {
+        self.lisp_settle_answer();
         self.last_polar = None;
         self.pick_hint = None;
         if self.running.is_some() {
@@ -80,6 +82,21 @@ impl Session {
         self.command_origin
     }
 
+    /// Whether the input now arriving is the person's own, not a script, LISP routine or
+    /// JSON/MCP call. Source only: it does not read Shift.
+    pub fn person_input(&self) -> bool {
+        self.command_origin == Origin::Person && !self.in_script && !self.program_input
+    }
+
+    /// Whether an AutoLISP routine is feeding the command line now: the `(command …)` call it makes,
+    /// or the token it types into a command that is already running. A script's own lines are the
+    /// program's input too ([`Session::start`] records [`Origin::Program`] for them), so this tells a
+    /// routine's call from a script's line, and a routine's call inside a script is this, not the
+    /// script's.
+    pub fn lisp_program_input(&self) -> bool {
+        self.program_input
+    }
+
     /// Start a command by name or alias as if typed at the command line. A script's commands are
     /// the program's ([`Origin::Program`]), as those of [`Session::start_programmatic`] are, and so
     /// is a command started by a token a LISP routine feeds through [`Session::typed`]: `(command
@@ -97,6 +114,7 @@ impl Session {
 
     /// [`Session::start`] with the command's origin recorded for its whole life.
     fn start_from(&mut self, name: &str, origin: Origin) -> Result<()> {
+        self.lisp_settle_answer();
         self.last_polar = None;
         self.pick_hint = None;
         let name = name.trim();
@@ -210,20 +228,61 @@ impl Session {
     /// Feed an object-snap pick, retaining its viewport origin for measurements. Point modifiers
     /// that combine or constrain coordinates produce ordinary drawing-space points.
     pub fn input_snapped(&mut self, hit: snap::SnapHit) -> Result<()> {
-        if let Some(position) = self.plan_snap_xyz(hit, self.pixel_size() * self.settings.aperture.max(1.0)) {
+        // The value of an expression the frames are working out comes before this pick, and is a
+        // typed one: it answers its prompt before the pick's origin is in place.
+        self.lisp_settle_answer();
+        if hit.deferred.is_none()
+            && let Some(position) = self.plan_snap_xyz(hit, self.pixel_size() * self.settings.aperture.max(1.0))
+        {
             return self.input_picked_point3(position, hit.mode);
         }
         let source = hit.viewport.filter(|_| self.point_mods.iter().all(|f| matches!(f, pointmod::Frame::Snap { mode } if *mode != 0)));
         let previous = std::mem::replace(&mut self.picked_viewport, source);
-        let result = self.input(hit.input());
+        // An object snap gives the Z of what it snapped to, as in AutoCAD: a survey point's
+        // level, a contour's elevation (OSNAPZ 1 uses the current elevation instead). A point
+        // picked through a layout viewport stays at z = 0.
+        let input = hit.input();
+        let point = match input {
+            Input::Point(p) if hit.viewport.is_none() && hit.mode != 0 => Some(p.to3(self.snap_z(&hit))),
+            _ => None,
+        };
+        let saved = std::mem::replace(&mut self.spatial_input, point);
+        let result = self.input(input);
+        self.spatial_input = saved;
         self.picked_viewport = previous;
         result
+    }
+
+    /// The Z an object snap gives a point: the Z of the object it snapped to at that point (of
+    /// the object found there, [`cmd::inquiry::z_at`], when the snap doesn't say), or ELEVATION
+    /// with OSNAPZ on.
+    pub(crate) fn snap_z(&self, hit: &snap::SnapHit) -> f64 {
+        let elevation = self.doc().map(|d| d.header.f64("ELEVATION", 0.0)).unwrap_or(0.0);
+        let on_source = || {
+            if let Some(z) = hit.world_z {
+                return z.is_finite().then_some(z);
+            }
+            let d = self.doc().ok()?;
+            let src = hit.source?;
+            let z = match src.leaf {
+                // An object inside a block reference: its Z where the snap lies, placed by the reference.
+                Some(l) => {
+                    let e = d.blocks.values().find_map(|b| b.entities.get(l.handle))?;
+                    cmd::inquiry::entity_z(e, l.to_block.apply(hit.point)).map(|z| l.z0 + l.zs * z)
+                }
+                None => cmd::inquiry::entity_z(d.entity(src.handle)?, hit.point),
+            };
+            z.filter(|z| z.is_finite())
+        };
+        let z = if self.settings.osnapz { elevation } else { on_source().unwrap_or_else(|| cmd::inquiry::z_at(self, hit.point)) };
+        if z.is_finite() { z } else { 0.0 }
     }
 
     /// Give an input to the running command. With no command running, `Enter` repeats the last
     /// command (as in AutoCAD) and points do nothing. A LISP routine waiting in a `get…`
     /// function takes the input instead; one paused in `command` carries on after it.
     pub fn input(&mut self, input: Input) -> Result<()> {
+        self.lisp_settle_answer();
         self.inputs = self.inputs.wrapping_add(1);
         if self.lisp_input(input.clone()) {
             return Ok(());
@@ -241,10 +300,12 @@ impl Session {
 
     pub(crate) fn input_ucs_point(&mut self, [x, y, z]: [f64; 3], explicit_z: bool) -> Result<()> {
         let xy = Vec2::new(x, y);
-        if let Some(reference) = self.spatial_draft_reference() {
+        if let Some(reference) = self.spatial_draft_reference().filter(|_| explicit_z || self.in_model_orbit()) {
             let frame = if explicit_z { self.ucs() } else { self.spatial_draft_ucs() };
             let z = if explicit_z { z } else { frame.to_ucs3(reference).z };
             self.input_point3(frame.to_wcs3(xy.to3(z)))
+        } else if explicit_z {
+            self.input_point3(self.input_ucs().to_wcs3(xy.to3(z)))
         } else {
             self.input(Input::Point(self.input_ucs().to_wcs(xy)))
         }
@@ -258,6 +319,10 @@ impl Session {
         if mode != 0 && self.snap_override().is_some_and(|requested| requested & mode != 0) {
             self.point_mods.pop();
         }
+        self.input_position(point)
+    }
+
+    pub(crate) fn input_position(&mut self, point: Vec3) -> Result<()> {
         let saved = self.spatial_input.replace(point);
         let result = self.input(Input::Point(point.xy()));
         self.spatial_input = saved;
@@ -314,7 +379,7 @@ impl Session {
 
     /// Apply the session's object-snap plane projection to a spatial snap.
     pub fn project_spatial_snap(&self, point: Vec3) -> Vec3 {
-        if !self.osnapz || self.spatial_draft_reference().is_none() {
+        if !self.settings.osnapz || self.spatial_draft_reference().is_none() {
             return point;
         }
         let frame = self.ucs();
@@ -380,6 +445,13 @@ impl Session {
             if input == Input::Enter
                 && let Some(last) = self.last_command.clone()
             {
+                // Why: `pastetable` has no standalone `interactive` factory because its TSV
+                // payload comes from the clipboard; repeat it with the last pasted payload.
+                if last == "pastetable"
+                    && let Some((tsv, th)) = self.last_paste_table.clone()
+                {
+                    return self.start_paste_table(&tsv, th);
+                }
                 return self.start(&last);
             }
             return Ok(());
@@ -551,16 +623,11 @@ impl Session {
 
     pub(crate) fn feed(&mut self, input: Option<Input>) -> Result<()> {
         let base = if matches!(input, Some(Input::Point(_))) { self.current_prompt().and_then(|p| p.base) } else { None };
-        let implicit = match &input {
-            Some(Input::Point(p)) if self.spatial_input.is_none_or(|v| v.xy() != *p) => self.spatial_point_at_xy(*p),
-            _ => None,
-        };
         let in_orbit = self.in_model_orbit();
         let Some(mut run) = self.running.take() else { return Ok(()) };
         let point = if let Some(Input::Point(p)) = &input {
             self.spatial_input
                 .filter(|v| v.xy() == *p)
-                .or(implicit)
                 .or_else(|| (in_orbit && (run.spatial_drafting() || run.planar_drafting())).then(|| p.to3(self.orbit_default_height())))
         } else {
             None
@@ -640,8 +707,9 @@ impl Session {
             }
             Err(EngineError::Internal(id, m)) => {
                 // Restore and end the command.
+                self.lisp_host_ends(self.suspended.is_some());
                 if let Ok(st) = self.state_mut() {
-                    st.doc = run.before.clone();
+                    st.restore_drawing(run.before.clone());
                 }
                 self.echo(format!("Internal error in {id}: {m}"));
                 self.resume_suspended();
@@ -663,7 +731,7 @@ impl Session {
         let (id, before, selection) = (run.id.clone(), run.before.clone(), run.selection_before.clone());
         if let Err(p) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.finish_guarded(run))) {
             if let Ok(st) = self.state_mut() {
-                st.doc = before;
+                st.restore_drawing(before);
                 st.selection = selection;
             }
             self.echo(format!("Internal error in {id}: {}", crate::guard::message(&*p)));
@@ -674,6 +742,9 @@ impl Session {
         // A typed selection mode or SIngle never outlives its command.
         self.select_mode = None;
         self.select_single = false;
+        // The command an expression was typed at the prompt of ends inside that expression's
+        // routine (Esc, or the expression failed): it is no command of the routine's.
+        let host = self.lisp_host_ends(self.suspended.is_some());
         if find_command(&run.id).is_some_and(|c| c.undoable)
             && let Err(e) = self.refuse_non_finite(None, &run.before, &run.selection_before, &run.id)
         {
@@ -695,7 +766,7 @@ impl Session {
         // A transparent command's changes belong to the command it ran inside, and a command a
         // LISP routine ran belongs to the routine's single undo step (the routine keeps it for U
         // inside it).
-        if self.suspended.is_some() || self.lisp_groups_undo() {
+        if self.suspended.is_some() || (self.lisp_groups_undo() && !host) {
             if let Ok(st) = self.state_mut()
                 && !Arc::ptr_eq(&run.before, &st.doc)
             {
@@ -711,6 +782,10 @@ impl Session {
         {
             st.push_undo(Snapshot { label: label.to_string(), doc: run.before.clone(), selection: run.selection_before.clone() });
             st.revision += 1;
+        }
+        // The routine's own undo step starts after the command it was started in.
+        if host {
+            self.lisp_rebase();
         }
     }
 
@@ -919,6 +994,9 @@ impl Session {
     /// Change the running array's live parameters. With no array running this does nothing; an
     /// invalid value is refused and leaves the command as it was.
     pub fn set_array_live(&mut self, v: &crate::ArrayLive) -> Result<()> {
+        // An edit in the array window comes after the value the frames are working out, which
+        // can change the array or end the command.
+        self.lisp_settle_answer();
         if self.array_live().is_none() {
             return Ok(());
         }
@@ -931,12 +1009,16 @@ impl Session {
     /// Ask the running polar array for its centre as the next canvas point
     /// ([`Interactive::array_pick_center`]).
     pub fn array_pick_center(&mut self) -> bool {
+        // The value the frames are working out answers the prompt it was typed at, not the centre's.
+        self.lisp_settle_answer();
         self.running.as_mut().is_some_and(|r| r.machine.array_pick_center())
     }
 
     /// Finish the running array: `Ok(true)` when the command ended, `Ok(false)` when there is no
     /// array command or it is still selecting objects.
     pub fn commit_array(&mut self) -> Result<bool> {
+        // The value the frames are working out is part of the array that is finished.
+        self.lisp_settle_answer();
         if self.array_live().is_none() {
             return Ok(false);
         }

@@ -88,8 +88,8 @@ impl LineM {
             let what = if first.mode == snap::mode::TAN { "tangent" } else { "perpendicular" };
             return Err(crate::EngineError::Other(format!("No {what} line through that point; pick another point.")));
         };
-        self.handles.push(s.add_entity(line(a, b))?);
-        self.pts = vec![a.to3(0.0), b.to3(0.0)];
+        self.handles.push(s.add_entity(line3(a.to3(0.0), s.point_position(b)))?);
+        self.pts = vec![a.to3(0.0), s.point_position(b)];
         self.first = None;
         s.last_point = b;
         Ok(Step::Continue)
