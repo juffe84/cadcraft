@@ -117,7 +117,7 @@ pub(super) fn draw(
     }
     let (steps, hover, shift) = painter.ctx().input(|input| (press::steps(&input.events), input.pointer.hover_pos(), input.modifiers.shift));
     let bar = app.cmd.ime_rect.map(|(bar, _)| bar).filter(|_| app.ui.show_command_line);
-    let tool_buttons = [app.canvas.orbit_button, app.canvas.terrain_display_button];
+    let tool_buttons = app.canvas.viewport_tools();
     let editor = crate::surface_editor::window_rect(app);
     let on_canvas = |at: Pos2| {
         frame.rect.contains(at)

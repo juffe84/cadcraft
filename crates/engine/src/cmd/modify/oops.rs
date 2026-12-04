@@ -6,7 +6,7 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use cadcraft_doc::{Drawing, Entity, EntityKind, EntityStore, Handle, Space};
+use cadcraft_doc::{Drawing, Entity, EntityKind, EntityStore, Group, Handle, Space};
 use serde_json::{Value, json};
 
 use crate::{Result, Session};
@@ -22,12 +22,15 @@ struct Taken {
 
 /// What the drawing's last erase removed, for OOPS.
 #[derive(Clone, Debug, Default)]
-pub(crate) struct Erased(Vec<Taken>);
+pub(crate) struct Erased {
+    entities: Vec<Taken>,
+    surfaces: Vec<Vec<Group>>,
+}
 
 impl Erased {
     /// Never bring back the objects `drop` picks.
     pub(crate) fn forget(&mut self, drop: impl Fn(Handle) -> bool) {
-        self.0.retain(|t| !drop(t.entity.handle));
+        self.entities.retain(|t| !drop(t.entity.handle));
     }
 }
 
@@ -35,9 +38,14 @@ impl Erased {
 /// Returns how many went; when none did, OOPS keeps what it had.
 pub(crate) fn erase_kept(s: &mut Session, hs: &[Handle]) -> Result<usize> {
     let d = s.doc_mut()?;
+    let selected: HashSet<_> = hs.iter().copied().collect();
+    let (surfaces, generated) = crate::cmd::terrain::linked::erased_surfaces(d, &selected);
+    let mut seen = HashSet::new();
     // Every neighbour is read before anything goes: objects erased together may be neighbours.
     let at: Vec<(Handle, Space, Option<Handle>, Option<Handle>)> = hs
         .iter()
+        .chain(&generated)
+        .filter(|&&h| seen.insert(h))
         .filter_map(|&h| {
             let space = d.space_of(h)?;
             let (below, above) = d.space(&space)?.neighbours(h)?;
@@ -55,6 +63,8 @@ pub(crate) fn erase_kept(s: &mut Session, hs: &[Handle]) -> Result<usize> {
     // (`refedit::after_command`), so what OOPS had stays.
     let refused = taken.iter().any(|t| crate::cmd::blocks::refedit::locked(d, t.entity.handle));
     if n > 0 && !refused {
+        let removed: HashSet<_> = surfaces.iter().flatten().map(|g| g.name.as_str()).collect();
+        d.groups.retain(|g| !removed.contains(g.name.as_str()));
         // The names of the erased references' records went with them: OOPS bringing them back
         // brings none back. Other references' names keep holding (#1660).
         if let Some(names) = s.record_names() {
@@ -62,13 +72,13 @@ pub(crate) fn erase_kept(s: &mut Session, hs: &[Handle]) -> Result<usize> {
                 names.erased(&t.entity);
             }
         }
-        s.state_mut()?.erased = Erased(taken);
+        s.state_mut()?.erased = Erased { entities: taken, surfaces };
     }
     Ok(n)
 }
 
 pub(super) fn run_oops(s: &mut Session, _p: &Value) -> Result<Value> {
-    let taken = s.state()?.erased.0.clone();
+    let Erased { entities: taken, surfaces } = s.state()?.erased.clone();
     let editing = s.state()?.block_edit.as_ref().map(|b| b.name.clone());
     let back: Vec<bool> = {
         let d = s.doc()?;
@@ -79,7 +89,17 @@ pub(super) fn run_oops(s: &mut Session, _p: &Value) -> Result<Value> {
     if !back.contains(&true) {
         return Ok(json!({ "restored": 0 }));
     }
-    let n = restore(s.doc_mut()?, &taken, &back);
+    let d = s.doc_mut()?;
+    let n = restore(d, &taken, &back);
+    for bundle in surfaces {
+        // OOPS may be used after further edits. Restore a surface only if its faces can all
+        // come back and none of its group names have been reused.
+        if bundle.first().is_some_and(|surface| surface.members.iter().all(|h| d.entity(*h).is_some()))
+            && !bundle.iter().any(|group| d.groups.iter().any(|g| g.name.eq_ignore_ascii_case(&group.name)))
+        {
+            d.groups.extend(bundle);
+        }
+    }
     Ok(json!({ "restored": n }))
 }
 

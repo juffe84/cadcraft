@@ -363,7 +363,7 @@ fn raise_text(text: &mut Text, dz: f64) {
     }
 }
 
-fn set_elevation(kind: &mut EntityKind, z: f64) {
+pub(super) fn set_elevation(kind: &mut EntityKind, z: f64) {
     let set = |p: &mut Vec3| p.z = z;
     match kind {
         EntityKind::Line(l) => {

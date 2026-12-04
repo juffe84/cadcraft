@@ -1,0 +1,1 @@
+- Erasing every face of a linked terrain removes its link and generated helpers while preserving its drawing sources. The Surface Editor can erase the selected surface directly, and Undo or OOPS can restore the linked surface.

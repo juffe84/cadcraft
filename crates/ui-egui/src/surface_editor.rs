@@ -9,8 +9,9 @@ mod cuts;
 mod source;
 pub(crate) use cuts::visible_triangles as removed_triangles;
 pub(crate) use source::{
-    PickMode, accepts_insertion, cancel_pick as cancel_source_pick, dashed_guide, paint as paint_sources, pick_base, pick_mode,
-    picking as picking_source, point_pick_active, preview_pick, refresh_overlay, segment_input, snap_segment_placement, toolbar,
+    PickMode, accepts_insertion, cancel_pick as cancel_source_pick, dashed_guide, displayed_source_labels, paint as paint_sources,
+    paint_height_labels, pick_base, pick_mode, picking as picking_source, point_pick_active, preview_pick, refresh_overlay, segment_input,
+    snap_segment_placement, toolbar,
 };
 
 pub(crate) const COMMAND: &str = "ui.terrain.editor";
@@ -181,6 +182,7 @@ pub(crate) fn dialog(app: &mut CadApp, ctx: &egui::Context, open: &mut bool) {
     let mut export = None;
     let mut editable_copy = false;
     let mut visibility = None;
+    let mut erase = None;
     let mut bounds = ctx.content_rect();
     if let Some(bottom) = app.canvas.viewport_tools_bottom() {
         bounds.min.y = (bottom + 6.0).min(bounds.max.y);
@@ -220,13 +222,21 @@ pub(crate) fn dialog(app: &mut CadApp, ctx: &egui::Context, open: &mut bool) {
             if std::mem::take(&mut state.focus_surface) {
                 selector.request_focus();
             }
+            let doc = app.session.doc().ok();
+            let group = doc.and_then(|doc| doc.groups.iter().find(|g| g.name == state.selected));
             if !active_tool {
                 ui.horizontal_wrapped(|ui| {
                     visibility = visibility_menu(ui, &state);
                     export = export_menu(ui);
+                    let removable = !app.session.prompting() && group.is_some_and(|group| !group.members.is_empty());
+                    let label = t("Delete Surface");
+                    let button = ui.add_enabled(removable, egui::Button::new(label));
+                    crate::control::record_widget(ui, &button, label, "button", None);
+                    if button.clicked() && let Some(group) = group {
+                        erase = Some(group.members.clone());
+                    }
                 });
             }
-            let group = app.session.doc().ok().and_then(|doc| doc.groups.iter().find(|g| g.name == state.selected));
             if group.is_some_and(|g| g.description.starts_with(cadcraft_doc::road::SURFACE_PREFIX)) {
                 state.source.prepare(app, key, &state.selected, false);
                 let label = t("Open Editable Copy");
@@ -327,6 +337,26 @@ pub(crate) fn dialog(app: &mut CadApp, ctx: &egui::Context, open: &mut bool) {
             Err(error) => Some(error),
         };
     }
+    if let Some(handles) = erase {
+        let locked = app.session.doc().is_ok_and(|doc| {
+            handles.iter().any(|&h| doc.entity(h).and_then(|entity| doc.layer(&entity.common.layer)).is_some_and(|layer| layer.locked))
+        });
+        if locked {
+            app.set_status(t("Unlock the surface layers before deleting the surface."));
+        } else {
+            let handles: Vec<_> = handles.iter().map(|h| h.hex()).collect();
+            match app.run("erase", json!({ "handles": handles })) {
+                Ok(result) if result["erased"].as_u64().unwrap_or(0) > 0 => {
+                    state.source.stop();
+                    state.focus_surface = true;
+                    app.set_status(t("Terrain surface deleted."));
+                    ctx.request_repaint();
+                }
+                Ok(_) => app.set_status(t("No terrain surface was deleted.")),
+                Err(error) => app.set_status(error),
+            }
+        }
+    }
     if let Some(params) = visibility {
         match app.run("tin.surface.visibility", params) {
             Ok(result) => {
@@ -379,6 +409,29 @@ pub(crate) fn dialog(app: &mut CadApp, ctx: &egui::Context, open: &mut bool) {
 mod tests {
     use super::*;
     use egui_kittest::kittest::Queryable;
+
+    #[test]
+    fn editor_deletes_the_selected_surface_and_keeps_its_source() {
+        let mut session = cadcraft_engine::Session::new();
+        let line = session.execute("3dpoly", &json!({"points":[[0,0,100],[10,0,101],[10,10,101]],"closed":true})).unwrap();
+        let handle = cadcraft_doc::Handle::parse_hex(line["handle"].as_str().unwrap()).unwrap();
+        session.execute("tin.link", &json!({"name":"Site","handles":[line["handle"]]})).unwrap();
+        let mut app = CadApp::new(session, Default::default());
+        app.start(COMMAND);
+        let mut h = egui_kittest::Harness::builder()
+            .with_size(egui::vec2(1000.0, 800.0))
+            .build_ui_state(|ui, app: &mut CadApp| crate::dialogs::show(app, ui.ctx()), app);
+        h.run_steps(3);
+
+        h.get_by_label("Delete Surface").click();
+        h.run_steps(3);
+        let doc = h.state().session.doc().unwrap();
+        assert!(doc.entity(handle).is_some());
+        assert!(!doc.groups.iter().any(|g| g.is_terrain_surface()));
+
+        h.state_mut().session.undo().unwrap();
+        assert!(h.state().session.doc().unwrap().groups.iter().any(|g| g.name == "Site"));
+    }
 
     #[test]
     fn source_elevation_extrapolation_can_be_toggled_with_the_keyboard() {

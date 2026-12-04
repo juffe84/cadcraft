@@ -1,0 +1,1 @@
+- With Point Elevations enabled, click near a line or polyline vertex or click its label to select it in Properties and highlight it in the drawing.

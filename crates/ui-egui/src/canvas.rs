@@ -18,6 +18,7 @@ mod cursor;
 mod cycle;
 mod draw;
 mod dyn_boxes;
+mod elevations;
 mod grid;
 mod grips;
 mod list;
@@ -136,6 +137,8 @@ pub struct CanvasState {
     orbit_scene: orbit_scene::Scene,
     orbit_button: Option<Rect>,
     terrain_display_button: Option<Rect>,
+    elevations_button: Option<Rect>,
+    elevation_vertex: Option<elevations::Selected>,
     pub(crate) orbit_cursor: Option<orbit_draft::DraftPoint>,
     pub(crate) draft_cursor: Option<cadcraft_geom::Vec3>,
     pub(crate) orbit_view_id: Option<egui::Id>,
@@ -249,11 +252,23 @@ impl CanvasState {
     }
 
     pub(crate) fn viewport_tools_bottom(&self) -> Option<f32> {
-        self.orbit_button.map(|rect| rect.bottom())
+        self.orbit_button.or(self.elevations_button).map(|rect| rect.bottom())
+    }
+
+    pub(crate) fn elevation_vertex(&self, uid: Option<u64>, handle: Handle) -> Option<usize> {
+        self.elevation_vertex.filter(|v| Some(v.uid) == uid && v.handle == handle).map(|v| v.index)
+    }
+
+    pub(crate) fn set_elevation_vertex(&mut self, uid: u64, handle: Handle, index: usize) {
+        self.elevation_vertex = Some(elevations::Selected { uid, handle, index });
+    }
+
+    fn viewport_tools(&self) -> [Option<Rect>; 3] {
+        [self.orbit_button, self.terrain_display_button, self.elevations_button]
     }
 
     fn over_viewport_tools(&self, at: Pos2) -> bool {
-        self.orbit_button.into_iter().chain(self.terrain_display_button).any(|rect| rect.contains(at))
+        self.viewport_tools().into_iter().flatten().any(|rect| rect.contains(at))
     }
 
     /// The active MSPACE viewport's contents when they are drawn apart from the layout's list
@@ -967,6 +982,11 @@ pub fn show(app: &mut CadApp, ui: &mut egui::Ui) {
     app.canvas.orbit_button = if model { point_cloud::orbit_button_rect(ui.available_rect_before_wrap()) } else { None };
     app.canvas.terrain_display_button =
         app.canvas.orbit_button.filter(|_| crate::terrain_display::available(app)).and_then(|orbit| crate::terrain_display::button_rect(ui, orbit));
+    app.canvas.elevations_button = app
+        .canvas
+        .terrain_display_button
+        .or_else(|| point_cloud::orbit_button_rect(ui.available_rect_before_wrap()))
+        .and_then(|beside| elevations::button_rect(ui, beside));
     if model {
         crate::surface_editor::refresh_overlay(app);
         point_cloud::navigation_bar(app, ui);
@@ -1551,6 +1571,7 @@ fn paint_canvas(frame: CanvasPaint<'_>) {
     crate::road_design::paint_preview(app, painter, |p| Some(xf.to_screen(p.xy())));
     crate::junction::paint_preview(app, painter, |p| Some(xf.to_screen(p.xy())));
     crate::surface_editor::paint_sources(app, painter, |p| Some(xf.to_screen(p.xy())));
+    elevations::plan(app, ui, painter, xf, xf_paper, active_vp.as_ref(), active_clip.as_ref());
     crate::survey_calc::paint_preview(app, painter, |p| Some(xf.to_screen(p.xy())));
     paint_pointer_overlay(
         &mut CanvasPaint {

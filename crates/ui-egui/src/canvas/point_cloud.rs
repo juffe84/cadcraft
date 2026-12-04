@@ -16,7 +16,7 @@ pub(super) fn navigation_bar(app: &mut CadApp, ui: &mut egui::Ui) {
         return;
     }
     let mut content = ui.available_rect_before_wrap();
-    if let Some(toggle) = app.canvas.terrain_display_button.or(app.canvas.orbit_button) {
+    if let Some(toggle) = app.canvas.elevations_button.or(app.canvas.terrain_display_button).or(app.canvas.orbit_button) {
         content.max.x = (toggle.left() - 8.0).max(content.left());
     }
     ui.scope_builder(egui::UiBuilder::new().max_rect(content), |ui| {
@@ -36,6 +36,7 @@ pub(super) fn orbit_button_rect(workspace: Rect) -> Option<Rect> {
 }
 
 pub(super) fn show_viewport_tools(app: &mut CadApp, ui: &mut egui::Ui) {
+    super::elevations::button(app, ui);
     crate::terrain_display::viewport_button(app, ui, app.canvas.terrain_display_button);
     let Some(rect) = app.canvas.orbit_button else { return };
     let active = app.session.state().is_ok_and(|state| state.orbit.is_some());
@@ -823,6 +824,7 @@ pub(super) fn orbit(app: &mut CadApp, ui: &mut egui::Ui) {
     crate::road_design::paint_preview(app, &painter, |p| project_source(&frame, p).map(|(pos, _)| pos));
     crate::junction::paint_preview(app, &painter, |p| project_source(&frame, p).map(|(pos, _)| pos));
     crate::surface_editor::paint_sources(app, &painter, |p| project_source(&frame, p).map(|(pos, _)| pos));
+    super::elevations::paint(app, ui, &painter, None, |p| project_source(&frame, p).map(|(pos, _)| pos));
     super::cloud_selection::draw(app, &painter, &response, rect);
 }
 

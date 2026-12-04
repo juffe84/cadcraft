@@ -624,7 +624,7 @@ fn pick_vertex(state: &mut SourceControls, at: Pos2, painter: &Painter, project:
     let mut candidates = state.snapshot.points.iter().filter(|p| !p.locked).filter_map(|p| marker(p.position).map(|screen| (p, screen)));
     let near = candidates.clone().filter(|(_, p)| p.distance(at) <= 12.0).min_by(|a, b| a.1.distance(at).total_cmp(&b.1.distance(at)));
     let label = if state.show_heights && near.is_none_or(|(_, position)| position.distance(at) > 4.0) {
-        height_labels(&state.snapshot, painter, state.label_size, &marker).find(|label| label.bounds.expand(2.0).contains(at))
+        height_labels(&state.snapshot.labels, painter, state.label_size, &marker).find(|label| label.bounds.expand(2.0).contains(at))
     } else {
         None
     };
@@ -760,15 +760,8 @@ pub(crate) fn paint(app: &CadApp, painter: &Painter, project: impl Fn(Vec3) -> O
             }
         }
     }
-    if state.show_heights {
-        for HeightLabel { at, bounds, galley, .. } in height_labels(&state.snapshot, painter, state.label_size, &project) {
-            painter.circle_filled(at, 1.4, colors.canvas_ink);
-            if !bounds.expand(8.0).contains(at) {
-                painter.line_segment([at, bounds.clamp(at)], Stroke::new(0.7, colors.canvas_ink));
-            }
-            painter.rect_filled(bounds.expand(1.0), 2.0, colors.canvas);
-            painter.galley(bounds.min, galley, colors.canvas_ink);
-        }
+    if state.show_heights && (!app.session.show_elevations || in_editor) {
+        paint_height_labels(&state.snapshot.labels, painter, state.label_size, &project, |_, _, _| {});
     }
     if in_editor {
         if let Some(draft) = &state.draft {
@@ -807,6 +800,34 @@ pub(crate) fn paint(app: &CadApp, painter: &Painter, project: impl Fn(Vec3) -> O
     }
 }
 
+pub(crate) fn displayed_source_labels(app: &CadApp) -> &[(Vec3, String)] {
+    let source = &app.surface_editor.source;
+    if source.show_heights && current_overlay(app) && (!app.session.show_elevations || app.ui.dialog.as_deref() == Some(super::DIALOG)) {
+        &source.snapshot.labels
+    } else {
+        &[]
+    }
+}
+
+pub(crate) fn paint_height_labels(
+    labels: &[(Vec3, String)],
+    painter: &Painter,
+    size: f32,
+    project: impl Fn(Vec3) -> Option<Pos2>,
+    mut label: impl FnMut(Vec3, Rect, &str),
+) {
+    let colors = Tokens::get();
+    for HeightLabel { world, at, bounds, galley } in height_labels(labels, painter, size, project) {
+        label(world, bounds, galley.text());
+        painter.circle_filled(at, 1.4, colors.canvas_ink);
+        if !bounds.expand(8.0).contains(at) {
+            painter.line_segment([at, bounds.clamp(at)], Stroke::new(0.7, colors.canvas_ink));
+        }
+        painter.rect_filled(bounds.expand(1.0), 2.0, colors.canvas);
+        painter.galley(bounds.min, galley, colors.canvas_ink);
+    }
+}
+
 struct HeightLabel {
     world: Vec3,
     at: Pos2,
@@ -815,7 +836,7 @@ struct HeightLabel {
 }
 
 fn height_labels<'a>(
-    snapshot: &'a Snapshot,
+    labels: &'a [(Vec3, String)],
     painter: &'a Painter,
     size: f32,
     project: impl Fn(Vec3) -> Option<Pos2> + 'a,
@@ -824,7 +845,7 @@ fn height_labels<'a>(
     let font = FontId::monospace(size);
     let clip = painter.clip_rect();
     let ink = Tokens::get().canvas_ink;
-    snapshot.labels.iter().filter_map(move |&(world, ref text)| {
+    labels.iter().filter_map(move |&(world, ref text)| {
         let at = project(world).filter(|p| clip.contains(*p))?;
         let galley = painter.layout_no_wrap(text.clone(), font.clone(), ink);
         let bounds = layout.place(at, galley.size(), clip);

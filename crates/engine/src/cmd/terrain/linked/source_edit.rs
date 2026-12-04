@@ -98,7 +98,7 @@ fn interpolated_height(start: f64, end: f64, step: usize, segments: usize) -> f6
 }
 
 /// Preserve curved segments as chords, interpolating each segment between its authored heights.
-fn raise_vertex(poly: &LwPolyline, vertex: usize, elevation: f64, command: &str) -> Result<Polyline3d> {
+pub(crate) fn raise_vertex(poly: &LwPolyline, vertex: usize, elevation: f64, command: &str) -> Result<Polyline3d> {
     let n = poly.vertices.len();
     let height = |i| if i == vertex { elevation } else { poly.elevation };
     let mut points = Vec::with_capacity(n);
@@ -113,7 +113,7 @@ fn raise_vertex(poly: &LwPolyline, vertex: usize, elevation: f64, command: &str)
         if sample_bulge(*a, poly.vertices[j], &mut samples) {
             let segments = samples.len().saturating_sub(1);
             if points.len() + segments.saturating_sub(1) > MAX_VERTICES {
-                return Err(bad(command, "The tessellated polyline exceeds the linked terrain vertex limit."));
+                return Err(bad(command, "The tessellated polyline exceeds the vertex limit."));
             }
             for (k, point) in samples.iter().enumerate().take(segments).skip(1) {
                 let z = interpolated_height(height(i), height(j), k, segments);
@@ -122,7 +122,7 @@ fn raise_vertex(poly: &LwPolyline, vertex: usize, elevation: f64, command: &str)
         }
     }
     if points.len() + usize::from(poly.closed) > MAX_VERTICES {
-        return Err(bad(command, "The tessellated polyline exceeds the linked terrain vertex limit."));
+        return Err(bad(command, "The tessellated polyline exceeds the vertex limit."));
     }
     Ok(Polyline3d { points, closed: poly.closed })
 }

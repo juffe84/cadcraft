@@ -23,6 +23,7 @@ mod path;
 mod source_edit;
 pub(crate) use flag::upgrade_legacy_flags;
 pub(crate) use path::{DRAW_SOURCE, REMOVE_CROSSED, RESTORE_CROSSED};
+pub(crate) use source_edit::raise_vertex;
 
 const LINK: &str = "tin.link";
 pub(super) const FLAG_PREFIX: &str = "CADCraft TIN flags ";
@@ -475,6 +476,32 @@ fn rebuild_road_copy(old: &Drawing, current: &Drawing, id: &str, group: &Group, 
     Some(build_with_plan(current, handles, Some(plan)))
 }
 
+/// Whole linked surfaces erased together with their private groups and generated helpers.
+pub(crate) fn erased_surfaces(d: &Drawing, handles: &HashSet<Handle>) -> (Vec<Vec<Group>>, Vec<Handle>) {
+    let mut bundles = Vec::new();
+    let mut generated = Vec::new();
+    for surface in &d.groups {
+        let Some(id) = surface.linked_terrain_id() else { continue };
+        if surface.members.is_empty() || !surface.members.iter().all(|h| handles.contains(h)) {
+            continue;
+        }
+        let source = format!("{SOURCE_PREFIX}{id}");
+        let flags = format!("{FLAG_PREFIX}{id}");
+        let cuts = fence::group_tags(id);
+        let mut bundle = vec![surface.clone()];
+        for group in &d.groups {
+            if group.description == source {
+                bundle.push(group.clone());
+            } else if group.description == flags || cuts.contains(&group.description) {
+                generated.extend_from_slice(&group.members);
+                bundle.push(group.clone());
+            }
+        }
+        bundles.push(bundle);
+    }
+    (bundles, generated)
+}
+
 /// Rebuild inside the source command's undo transaction, after other geometry updates.
 pub(crate) fn after_command(s: &mut Session, before: Option<&Arc<Drawing>>, uid: Option<u64>, ok: bool) {
     let Some(old) = before.filter(|_| ok) else { return };
@@ -540,6 +567,49 @@ pub(crate) fn after_command(s: &mut Session, before: Option<&Arc<Drawing>>, uid:
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn deleting_the_selected_surface_keeps_sources_and_oops_restores_the_link() {
+        let mut s = Session::new();
+        let a = s.execute("3dpoly", &json!({ "points": [[0, 0, 2], [10, 0, 3], [0, 10, 4]], "closed": true })).unwrap();
+        let source = Handle::parse_hex(a["handle"].as_str().unwrap()).unwrap();
+        s.execute("tin.link", &json!({ "name": "Site", "handles": [source.hex()] })).unwrap();
+        let surface = s.doc().unwrap().groups.iter().find(|g| g.name == "Site").unwrap().clone();
+        assert!(!surface.members.is_empty());
+
+        s.set_selection(surface.members.clone());
+        s.execute("erase.selection", &json!({})).unwrap();
+        let d = s.doc().unwrap();
+        assert!(d.entity(source).is_some());
+        assert!(d.groups.iter().all(|g| g.name != "Site"));
+        assert!(surface.members.iter().all(|&h| d.entity(h).is_none()));
+
+        s.execute("oops", &json!({})).unwrap();
+        let d = s.doc().unwrap();
+        assert!(d.groups.contains(&surface));
+        let source_group = format!("{SOURCE_PREFIX}{}", surface.linked_terrain_id().unwrap());
+        assert_eq!(sources(d, &source_group), [source]);
+        assert!(surface.members.iter().all(|&h| d.entity(h).is_some()));
+    }
+
+    #[test]
+    fn tin_from_source_lines_rebuilds_after_each_vertex_elevation_edit() {
+        let mut s = Session::new();
+        let poly = s.execute("3dpoly", &json!({ "points": [[0, 0, 2], [12, 0, 3], [0, 8, 4]], "closed": true })).unwrap();
+        s.execute("tin", &json!({ "name": "Site", "handles": [poly["handle"]] })).unwrap();
+        assert!(terrain_points(&s).contains(&Vec3::new(12.0, 0.0, 3.0)));
+
+        for elevation in [9.0, 7.0] {
+            s.execute("properties.set", &json!({ "handle": poly["handle"], "vertexElevation": { "vertex": 1, "elevation": elevation } })).unwrap();
+            let at_source: Vec<_> = terrain_points(&s).into_iter().filter(|p| p.xy() == Vec2::new(12.0, 0.0)).collect();
+            assert!(!at_source.is_empty());
+            assert!(at_source.iter().all(|p| p.z == elevation));
+        }
+
+        s.undo().unwrap();
+        assert!(terrain_points(&s).contains(&Vec3::new(12.0, 0.0, 9.0)));
+        assert!(!terrain_points(&s).contains(&Vec3::new(12.0, 0.0, 7.0)));
+    }
 
     fn flags(s: &Session) -> Vec<Vec3> {
         let d = s.doc().unwrap();

@@ -1,0 +1,1 @@
+- Properties can set a line or polyline to one elevation. For a single polyline, it can also edit a numbered vertex's Z. A horizontal 2D polyline without width converts to a 3D polyline when a vertex leaves its plane, approximating curves with straight segments.

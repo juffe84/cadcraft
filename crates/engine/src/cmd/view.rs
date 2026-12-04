@@ -18,6 +18,17 @@ pub(super) use vports::{config_names, config_tiles, model_vports, tile_model};
 
 pub fn specs() -> Vec<CommandSpec> {
     let mut v = vec![
+        CommandSpec::new("view.elevations", "Point Elevations", |s, p| {
+            let enabled = p.get("enabled").map_or(Ok(!s.show_elevations), |value| {
+                value.as_bool().ok_or_else(|| bad("view.elevations", "`enabled` must be a boolean"))
+            })?;
+            s.show_elevations = enabled;
+            Ok(json!({ "enabled": enabled }))
+        })
+        .menu(&["View", "Point Elevations"])
+        .params("{enabled?: bool (omit to toggle)} → {enabled}")
+        .noundo()
+        .transparent(),
         CommandSpec::new("zoom", "Zoom", run_zoom)
             .alias(&["z"])
             .params("{mode: extents|all|window|previous|in|out|center|dynamic|scale|realtime|object, p1?, p2?, center?, height?, factor?, xp?: bool (scale relative to paper space: in a viewport, `factor` paper units per model unit), limits?: bool (scale relative to the limits)} (center/dynamic: `center` + `height`, or `factor` with `xp`/`limits`; realtime: `factor` about the view centre; typed: Enter at the first prompt starts Realtime)")

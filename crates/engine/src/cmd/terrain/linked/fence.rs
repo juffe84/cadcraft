@@ -156,6 +156,10 @@ pub(super) fn restore_crossed(s: &mut Session, group: &str, path: Vec<Vec3>) -> 
     Ok(json!({"restored":restored}))
 }
 
+pub(super) fn group_tags(id: &str) -> [String; 2] {
+    [format!("{CUT_PREFIX}{id}"), format!("{RESTORE_PREFIX}{id}")]
+}
+
 fn store_path(s: &mut Session, id: &str, path: Vec<Vec3>, restore: bool, command: &str) -> Result<()> {
     let tag = format!("{CUT_PREFIX}{id}");
     let doc = s.doc()?;

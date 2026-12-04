@@ -104,6 +104,8 @@ pub struct Session {
     /// across a switch is rejected even when a later switch returns to the same drawing.
     pub doc_epoch: u64,
     pub settings: Settings,
+    /// Whether drawing views annotate CAD points and vertices with their elevations.
+    pub show_elevations: bool,
     pub running: Option<Running>,
     /// How many commands were started, nested transparent ones left out.
     pub commands_started: u64,
@@ -235,6 +237,7 @@ impl Session {
             active: 0,
             doc_epoch: 0,
             settings: Settings::default(),
+            show_elevations: false,
             running: None,
             commands_started: 0,
             inputs: 0,

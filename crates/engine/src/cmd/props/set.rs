@@ -11,8 +11,8 @@ use cadcraft_doc::{
 use cadcraft_geom::{Vec2, Vec3};
 use serde_json::{Value, json};
 
-use super::{parse_color, parse_transparency};
-use crate::cmd::{bad, point_value, str_param, targets};
+use super::{change::set_elevation, parse_color, parse_transparency};
+use crate::cmd::{bad, f64_req, point_value, str_param, targets};
 use crate::properties::{LINE_PITCH, is_dim_linetype, join_post, split_post};
 use crate::{Result, Session};
 
@@ -34,6 +34,8 @@ const SET_KEYS: &[&str] = &[
     "lineweight",
     "ltscale",
     "thickness",
+    "elevation",
+    "vertexElevation",
     "transparency",
     "visible",
     "annotative",
@@ -290,12 +292,82 @@ impl LeftOut {
     }
 }
 
+const SET: &str = "properties.set";
+
+fn set_vertex_elevation(s: &mut Session, hs: &[Handle], left_out: &LeftOut, p: &Value) -> Result<Value> {
+    if hs.is_empty() {
+        return Ok(left_out.result(0, &[]));
+    }
+    let [handle] = hs else { return Err(bad(SET, "Select a single line or polyline to edit a vertex.")) };
+    if p.as_object().is_some_and(|o| o.keys().any(|k| !matches!(k.as_str(), "handles" | "handle" | "vertexElevation"))) {
+        return Err(bad(SET, "Set a vertex elevation separately from other properties."));
+    }
+    let edit = &p["vertexElevation"];
+    let index = edit["vertex"].as_u64().and_then(|i| usize::try_from(i).ok()).ok_or_else(|| bad(SET, "Enter a valid vertex index."))?;
+    let z = f64_req(SET, edit, "elevation")?;
+    if z.abs() > 1e12 {
+        return Err(bad(SET, "Enter an elevation within the drawing coordinate range."));
+    }
+    let entity = s.doc()?.entity(*handle).ok_or(cadcraft_doc::DocError::NoEntity(*handle))?;
+    let mut kind = entity.kind.clone();
+    let mut conversion_message = None;
+    let changed = match &mut kind {
+        EntityKind::Line(line) => {
+            let point = [&mut line.a, &mut line.b].into_iter().nth(index);
+            change_vertex_z(point, z)?
+        }
+        EntityKind::Polyline3d(poly) => change_vertex_z(poly.points.get_mut(index), z)?,
+        EntityKind::LwPolyline(poly) => {
+            if index >= poly.vertices.len() {
+                return Err(bad(SET, "The selected vertex does not exist."));
+            }
+            if entity.common.extrusion != Vec3::Z {
+                return Err(bad(SET, "Editing a single vertex elevation requires a horizontal 2D polyline."));
+            }
+            if z == poly.elevation {
+                return Ok(left_out.result(0, &[]));
+            }
+            if poly.const_width != 0.0 || poly.vertices.iter().any(|v| v.start_width != 0.0 || v.end_width != 0.0) {
+                return Err(bad(SET, "A 3D polyline cannot retain the width of this 2D polyline."));
+            }
+            let poly3d = crate::cmd::terrain::linked::raise_vertex(poly, index, z, SET)?;
+            conversion_message = Some(if poly3d.points.len() > poly.vertices.len() {
+                "Converted to a 3D polyline. Curved segments are represented by straight segments."
+            } else {
+                "Converted to a 3D polyline."
+            });
+            kind = EntityKind::Polyline3d(poly3d);
+            true
+        }
+        _ => return Err(bad(SET, "Select a line or polyline to edit a vertex.")),
+    };
+    if changed {
+        s.doc_mut()?.modify_entity(*handle, |e| e.kind = kind)?;
+    }
+    let mut result = left_out.result(usize::from(changed), &[]);
+    if let Some(message) = conversion_message {
+        result["converted"] = json!(true);
+        result["message"] = json!(message);
+    }
+    Ok(result)
+}
+
+fn change_vertex_z(point: Option<&mut Vec3>, z: f64) -> Result<bool> {
+    let point = point.ok_or_else(|| bad(SET, "The selected vertex does not exist."))?;
+    let changed = point.z != z;
+    point.z = z;
+    Ok(changed)
+}
+
 pub(super) fn run_set(s: &mut Session, p: &Value) -> Result<Value> {
     let hs = targets(s, p)?;
     if hs.is_empty() {
         return Err(bad("properties.set", "nothing selected"));
     }
     let (hs, left_out) = LeftOut::split(s, hs)?;
+    if p.get("vertexElevation").is_some() {
+        return set_vertex_elevation(s, &hs, &left_out, p);
+    }
     let color = p.get("color").map(|c| parse_color(c).ok_or_else(|| bad("properties.set", "bad colour"))).transpose()?;
     let transparency = p
         .get("transparency")
@@ -403,10 +475,6 @@ pub(super) fn run_set(s: &mut Session, p: &Value) -> Result<Value> {
                 EntityKind::MText(t) => mtext(t, &c, &mut used),
                 EntityKind::MLeader(m) => mleader(m, &c, &mut used),
                 EntityKind::LwPolyline(pl) => {
-                    if let Some(z) = c.num("elevation") {
-                        pl.elevation = z;
-                        used.insert("elevation");
-                    }
                     if let Some(x) = c.num("width").filter(|x| *x >= 0.0) {
                         pl.const_width = x;
                         used.insert("width");
@@ -426,6 +494,12 @@ pub(super) fn run_set(s: &mut Session, p: &Value) -> Result<Value> {
                 EntityKind::Dimension(dm) => dimension(dm, &c, h, &mut used),
                 EntityKind::Hatch(ha) => hatch(ha, &c, &mut used),
                 _ => {}
+            }
+            if let Some(z) = c.num("elevation")
+                && matches!(e.kind, EntityKind::Line(_) | EntityKind::LwPolyline(_) | EntityKind::Polyline3d(_))
+            {
+                set_elevation(&mut e.kind, z);
+                used.insert("elevation");
             }
             if let Some(changes) = &xd {
                 super::xdata::apply(&mut e.common.xdata, changes);
@@ -891,5 +965,51 @@ mod tests {
         // A library pattern is drawn from the library: it has no lines of its own.
         s.execute("properties.set", &json!({ "handles": [h.hex()], "pattern": "ANSI31" })).unwrap();
         assert!(hatch_of(&s, h).pattern_lines.is_empty());
+    }
+    #[test]
+    fn line_elevation_sets_both_endpoints_without_changing_their_xy() {
+        let mut s = Session::new();
+        let a = Vec3::new(1.0, 3.0, 2.0);
+        let b = Vec3::new(7.0, 5.0, 4.0);
+        let h = s.add_entity(EntityKind::Line(Line { a, b })).unwrap();
+        let elevation = a.z + b.z;
+        let result = s.execute(SET, &json!({ "handle": h.hex(), "elevation": elevation })).unwrap();
+        assert_eq!(result["ignored"], json!([]));
+        let EntityKind::Line(line) = &s.doc().unwrap().entity(h).unwrap().kind else { panic!("expected a line") };
+        assert_eq!((line.a, line.b), (a.xy().to3(elevation), b.xy().to3(elevation)));
+    }
+
+    #[test]
+    fn polyline_vertex_can_leave_its_plane_and_then_the_entire_polyline_can_be_leveled() {
+        let mut s = Session::new();
+        let z = 6.0;
+        let points = [Vec2::new(1.0, 0.0), Vec2::new(8.0, 0.0), Vec2::new(8.0, 5.0)];
+        let h = s
+            .add_entity(EntityKind::LwPolyline(cadcraft_doc::LwPolyline {
+                vertices: points.into_iter().map(cadcraft_geom::PolyVertex::new).collect(),
+                closed: true,
+                const_width: 0.0,
+                elevation: z,
+                plinegen: false,
+            }))
+            .unwrap();
+        let edit = |vertex, elevation| json!({ "handle": h.hex(), "vertexElevation": { "vertex": vertex, "elevation": elevation } });
+        let result = s.execute(SET, &edit(1, z + 4.0)).unwrap();
+        assert_eq!(result["converted"], true);
+        let read = |s: &Session| {
+            let EntityKind::Polyline3d(polyline) = &s.doc().unwrap().entity(h).unwrap().kind else { panic!("expected a 3D polyline") };
+            assert!(polyline.closed);
+            polyline.points.clone()
+        };
+        let converted = read(&s);
+        assert_eq!(converted, vec![points[0].to3(z), points[1].to3(z + 4.0), points[2].to3(z)]);
+        assert!(s.execute(SET, &edit(points.len(), z)).is_err());
+        assert_eq!(read(&s), converted);
+        s.execute(SET, &edit(2, z - 1.0)).unwrap();
+        assert_eq!(read(&s), vec![converted[0], converted[1], points[2].to3(z - 1.0)]);
+        s.execute(SET, &json!({ "handle": h.hex(), "elevation": z })).unwrap();
+        assert_eq!(read(&s), points.map(|p| p.to3(z)));
+        s.undo().unwrap();
+        assert_eq!(read(&s)[2], points[2].to3(z - 1.0));
     }
 }

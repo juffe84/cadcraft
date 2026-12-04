@@ -640,6 +640,55 @@ fn edit_field(ui: &mut egui::Ui, id: egui::Id, value: String) -> Option<String> 
     out
 }
 
+/// Select an authored vertex by its displayed number and edit its Z independently.
+fn polyline_vertex_rows(
+    ui: &mut egui::Ui,
+    e: &cadcraft_doc::Entity,
+    len: impl Fn(f64) -> String,
+    bad: &mut Option<String>,
+    selected: Option<usize>,
+    next: &mut Option<usize>,
+) -> Option<Value> {
+    let count = match &e.kind {
+        EntityKind::Line(_) => 2,
+        EntityKind::LwPolyline(p) if e.common.extrusion == cadcraft_geom::Vec3::Z => p.vertices.len(),
+        EntityKind::Polyline3d(p) => p.points.len(),
+        _ => return None,
+    };
+    if count == 0 {
+        return None;
+    }
+    let id = ui.scope_id().with("properties-vertex");
+    let vertex = selected.unwrap_or(0).min(count - 1);
+    let mut index = vertex + 1;
+    prop_row(ui, "Vertex", |ui| {
+        if ui.add(egui::DragValue::new(&mut index).range(1..=count)).changed() {
+            *next = index.checked_sub(1);
+            ui.ctx().request_repaint();
+        }
+    });
+    let point = match &e.kind {
+        EntityKind::Line(line) => [line.a, line.b][vertex],
+        EntityKind::LwPolyline(p) => p.vertices.get(vertex)?.p.to3(p.elevation),
+        EntityKind::Polyline3d(p) => *p.points.get(vertex)?,
+        _ => return None,
+    };
+    prop_row(ui, "Vertex X", |ui| read_only(ui, &len(point.x)));
+    prop_row(ui, "Vertex Y", |ui| read_only(ui, &len(point.y)));
+    let mut edit = None;
+    prop_row(ui, "Vertex Z", |ui| {
+        let field = edit_field(ui, id.with((e.handle, vertex)), len(point.z));
+        if let Some(z) = number(field, bad) {
+            edit = Some(json!({ "handle": e.handle.hex(), "vertexElevation": { "vertex": vertex, "elevation": z } }));
+        }
+    });
+    edit
+}
+
+fn shared_elevation(a: f64, remaining: impl IntoIterator<Item = f64>, len: impl Fn(f64) -> String) -> String {
+    if remaining.into_iter().all(|z| z == a) { len(a) } else { VARIES.to_owned() }
+}
+
 /// Text waiting in an attribute's Properties field, kept with the attribute it was typed into: a
 /// reorder, an edit from elsewhere, or an undo can put another attribute in that place. The whole
 /// row is kept, which holds the whole stored attribute (`AttributeRow::record`): two attributes can
@@ -1265,10 +1314,19 @@ pub(crate) fn properties_section(app: &mut CadApp, ui: &mut egui::Ui) {
     let desc = described::described(ui, app, &sel);
     let mut edit: Option<described::Edit> = None;
     let drawn = desc.as_ref().is_some_and(|desc| described::groups(ui, d, desc, ids, &mut edit, &mut bad));
+    let picked_vertex = app.canvas.elevation_vertex(uid, e.handle);
+    let mut next_vertex = None;
     if !drawn && sel.len() == 1 {
         group(ui, "Geometry");
         match &e.kind {
             EntityKind::Line(l) => {
+                let elevation = shared_elevation(l.a.z, [l.b.z], len);
+                num(ui, "Elevation", "elevation", elevation, &mut set, &mut bad, ids);
+                if picked_vertex.is_some()
+                    && let Some(edit) = polyline_vertex_rows(ui, &e, len, &mut bad, picked_vertex, &mut next_vertex)
+                {
+                    set = Some(edit);
+                }
                 prop_row(ui, "Start X", |ui| {
                     if let Some(f) = number(edit_field(ui, ui.scope_id().with(("sx", ids)), len(l.a.x)), &mut bad) {
                         set = Some(json!({ "handles": ids, "start": [f, l.a.y] }));
@@ -1335,6 +1393,9 @@ pub(crate) fn properties_section(app: &mut CadApp, ui: &mut egui::Ui) {
             }
             EntityKind::LwPolyline(pl) => {
                 num(ui, "Elevation", "elevation", len(pl.elevation), &mut set, &mut bad, ids);
+                if let Some(edit) = polyline_vertex_rows(ui, &e, len, &mut bad, picked_vertex, &mut next_vertex) {
+                    set = Some(edit);
+                }
                 num(ui, "Global width", "width", len(pl.const_width), &mut set, &mut bad, ids);
                 let g = cadcraft_geom::Polyline { vertices: pl.vertices.clone(), closed: pl.closed };
                 prop_row(ui, "Length", |ui| read_only(ui, &len(g.len())));
@@ -1349,7 +1410,14 @@ pub(crate) fn properties_section(app: &mut CadApp, ui: &mut egui::Ui) {
                     }
                 });
             }
-            EntityKind::Polyline3d(_) => {
+            EntityKind::Polyline3d(pl) => {
+                if let Some((first, rest)) = pl.points.split_first() {
+                    let elevation = shared_elevation(first.z, rest.iter().map(|p| p.z), len);
+                    num(ui, "Elevation", "elevation", elevation, &mut set, &mut bad, ids);
+                }
+                if let Some(edit) = polyline_vertex_rows(ui, &e, len, &mut bad, picked_vertex, &mut next_vertex) {
+                    set = Some(edit);
+                }
                 num(ui, "Height Offset", "heightOffset", len(0.0), &mut set, &mut bad, ids);
             }
             EntityKind::Hatch(hh) => {
@@ -1651,6 +1719,14 @@ pub(crate) fn properties_section(app: &mut CadApp, ui: &mut egui::Ui) {
             _ => {}
         }
     }
+    if let Some((uid, vertex)) = uid.zip(next_vertex) {
+        app.canvas.set_elevation_vertex(uid, e.handle, vertex);
+    }
+    let elevation_feedback = ui.scope_id().with(("properties-elevation-feedback", uid, e.handle));
+    if let Some(feedback) = ui.data_mut(|d| d.get_temp::<String>(elevation_feedback)) {
+        let response = ui.label(feedback);
+        ui.ctx().accesskit_node_builder(response.id, |node| node.set_live(egui::accesskit::Live::Polite));
+    }
     if let Some(mut p) = set {
         // A rotation is typed as shown (from ANGBASE, in the ANGDIR sense); properties.set takes it
         // from +X counterclockwise.
@@ -1659,7 +1735,36 @@ pub(crate) fn properties_section(app: &mut CadApp, ui: &mut egui::Ui) {
         {
             *r = json!(app.session.angle_settings().unshown(v.to_radians()).to_degrees());
         }
-        let _ = app.run("properties.set", p);
+        let elevation_edit = p.get("vertexElevation").is_some() || p.get("elevation").is_some();
+        let converted_point = match &e.kind {
+            EntityKind::LwPolyline(poly) => picked_vertex
+                .filter(|&i| p["vertexElevation"]["vertex"].as_u64() == u64::try_from(i).ok())
+                .and_then(|i| poly.vertices.get(i))
+                .zip(p["vertexElevation"]["elevation"].as_f64())
+                .map(|(vertex, z)| vertex.p.to3(z)),
+            _ => None,
+        };
+        let result = app.run("properties.set", p);
+        if let Some((uid, point)) = uid.zip(converted_point)
+            && result.as_ref().is_ok_and(|value| value["converted"] == true)
+            && let Some(EntityKind::Polyline3d(poly)) = app.session.doc().ok().and_then(|doc| doc.entity(e.handle)).map(|entity| &entity.kind)
+            && let Some(index) = poly.points.iter().position(|&p| p == point)
+        {
+            app.canvas.set_elevation_vertex(uid, e.handle, index);
+        }
+        if elevation_edit {
+            let feedback = match result {
+                Ok(value) => value["message"]
+                    .as_str()
+                    .map(crate::i18n::t)
+                    .unwrap_or_else(|| {
+                        if value["changed"].as_u64() == Some(0) { crate::tl!("Nothing was changed.") } else { crate::tl!("Elevation updated.") }
+                    })
+                    .to_owned(),
+                Err(error) => crate::i18n::t(error.strip_prefix("invalid parameters for `properties.set`: ").unwrap_or(&error)).to_owned(),
+            };
+            ui.data_mut(|d| d.insert_temp(elevation_feedback, feedback));
+        }
     }
     // A described row the engine couldn't take (a value out of range…) says so.
     if let Some(e) = edit
@@ -1917,6 +2022,36 @@ mod tests {
             egui_kittest::Harness::builder().with_size(vec2(400.0, 1200.0)).build_ui_state(|ui, app: &mut CadApp| properties_section(app, ui), app);
         h.run_steps(3);
         h
+    }
+
+    #[test]
+    fn properties_edits_the_selected_vertex_and_levels_the_polyline() {
+        use egui::accesskit::Role;
+
+        let mut app = CadApp::new(Session::default(), Services::default());
+        let points = [[0, 0, 1], [4, 0, 2], [4, 4, 3]];
+        let result = app.run("3dpoly", json!({ "points": points })).unwrap();
+        let handle = cadcraft_doc::Handle::parse_hex(result["handle"].as_str().unwrap()).unwrap();
+        app.session.set_selection(vec![handle]);
+        let mut h = palette(app);
+
+        h.get_by_role_and_label(Role::SpinButton, "Vertex").set_value_accesskit(2.0);
+        h.run_steps(3);
+        for (field, value) in [("Vertex Z", "7"), ("Elevation", "9")] {
+            h.get_by_role_and_label(Role::TextInput, field).focus();
+            h.run_steps(2);
+            assert!(h.get_by_role_and_label(Role::TextInput, field).is_focused());
+            h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
+            h.run_steps(2);
+            h.get_by_role_and_label(Role::TextInput, field).type_text(value);
+            h.run_steps(2);
+            h.key_press(egui::Key::Enter);
+            h.run_steps(3);
+            let e = h.state().session.doc().unwrap().entity(handle).unwrap();
+            let EntityKind::Polyline3d(poly) = &e.kind else { panic!("expected a 3D polyline") };
+            let heights: Vec<_> = poly.points.iter().map(|p| p.z).collect();
+            assert_eq!(heights, if field == "Vertex Z" { [1.0, 7.0, 3.0] } else { [9.0; 3] });
+        }
     }
 
     /// Types `text` into the first `*VARIES*` field (the Radius, whose row comes first) and commits it.

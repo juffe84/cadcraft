@@ -1,0 +1,1 @@
+- Point Elevations in the viewport and View menu shows Z labels for visible CAD points, line and arc endpoints, and polyline vertices without opening the terrain editor.
