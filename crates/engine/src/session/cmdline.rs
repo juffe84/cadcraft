@@ -175,6 +175,7 @@ impl Session {
                 };
                 if let Some(point) = point {
                     self.last_polar = None;
+                    let point = if tt.split(',').count() == 2 { prompt.default_elevation(point) } else { point };
                     return self.input_point3(point);
                 }
             }

@@ -1270,7 +1270,7 @@ fn track_cursor(app: &mut CadApp, raw: Option<Vec2>, xf: &Xf, ctx: &egui::Contex
         if let Some(point) = app.canvas.draft_cursor
             && let Some(f) = dyn_frame
             && let Some(e) = crate::dyninput::parse(&app.cmd.buffer, &f)
-            && let Some(held) = crate::dyninput::resolve_xyz(&e, &f, point, false)
+            && let Some(held) = crate::dyninput::resolve_draft_xyz(&app.session, &e, &f, point, false)
         {
             app.canvas.draft_cursor = Some(held);
             app.canvas.cursor = Some(held.xy());
@@ -1290,7 +1290,10 @@ fn track_cursor(app: &mut CadApp, raw: Option<Vec2>, xf: &Xf, ctx: &egui::Contex
 
 fn place_command_point(app: &mut CadApp, point: Vec2, frame: Option<crate::dyninput::Frame>) -> cadcraft_engine::Result<()> {
     let entry = frame.as_ref().and_then(|frame| crate::dyninput::parse(&app.cmd.buffer, frame).map(|entry| (frame, entry)));
-    let typed = app.canvas.draft_cursor.and_then(|p| entry.as_ref().and_then(|(frame, entry)| crate::dyninput::resolve_xyz(entry, frame, p, true)));
+    let typed = app
+        .canvas
+        .draft_cursor
+        .and_then(|p| entry.as_ref().and_then(|(frame, entry)| crate::dyninput::resolve_draft_xyz(&app.session, entry, frame, p, true)));
     if entry.is_some() {
         app.cmd.clear_entry();
     }
@@ -1548,6 +1551,7 @@ fn paint_canvas(frame: CanvasPaint<'_>) {
     crate::road_design::paint_preview(app, painter, |p| Some(xf.to_screen(p.xy())));
     crate::junction::paint_preview(app, painter, |p| Some(xf.to_screen(p.xy())));
     crate::surface_editor::paint_sources(app, painter, |p| Some(xf.to_screen(p.xy())));
+    crate::survey_calc::paint_preview(app, painter, |p| Some(xf.to_screen(p.xy())));
     paint_pointer_overlay(
         &mut CanvasPaint {
             app,

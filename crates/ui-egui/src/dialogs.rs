@@ -43,6 +43,7 @@ pub fn show(app: &mut CadApp, ctx: &egui::Context) {
         "bedit" => crate::bedit::dialog(app, ctx, &mut open),
         "authoring" => crate::bedit::authoring_dialog(app, ctx, &mut open),
         "earthwork" => crate::earthwork::dialog(app, ctx, &mut open),
+        "survey_calc" => crate::survey_calc::dialog(app, ctx, &mut open),
         crate::junction::DIALOG => crate::junction::dialog(app, ctx, &mut open),
         crate::road_design::DIALOG => crate::road_design::dialog(app, ctx, &mut open),
         crate::surface_editor::DIALOG => crate::surface_editor::dialog(app, ctx, &mut open),

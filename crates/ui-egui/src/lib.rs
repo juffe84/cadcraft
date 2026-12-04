@@ -79,6 +79,7 @@ mod road_design;
 pub mod save_loss;
 pub mod shortcut_menus;
 mod surface_editor;
+mod survey_calc;
 mod terrain_display;
 pub mod theme;
 pub mod title_bar;
@@ -433,6 +434,7 @@ pub struct CadApp {
     /// The Write Block dialog ([`wblock`]).
     pub wblock: wblock::State,
     earthwork: Option<earthwork::State>,
+    survey_calc: Option<survey_calc::State>,
     junction: Option<junction::State>,
     terrain_display_focus: bool,
     surface_editor: surface_editor::State,
@@ -518,6 +520,7 @@ impl CadApp {
             bedit: bedit::State::default(),
             wblock: wblock::State::default(),
             earthwork: None,
+            survey_calc: None,
             junction: None,
             terrain_display_focus: false,
             surface_editor: surface_editor::State::default(),

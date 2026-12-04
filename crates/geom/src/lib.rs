@@ -16,6 +16,7 @@ mod nurbs;
 pub mod region;
 mod spline;
 mod spline_fit;
+pub mod survey;
 pub mod terrain;
 mod vec;
 

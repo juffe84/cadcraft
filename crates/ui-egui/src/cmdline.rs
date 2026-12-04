@@ -573,7 +573,7 @@ pub fn submit(app: &mut CadApp) {
         let done = crate::dyninput::parse(&app.cmd.buffer, &f).and_then(|e| {
             if e.has_z(&f) {
                 let cursor = app.canvas.draft_cursor.or_else(|| app.session.spatial_point_at_xy(cursor))?;
-                let point = crate::dyninput::resolve_xyz(&e, &f, cursor, true)?;
+                let point = crate::dyninput::resolve_draft_xyz(&app.session, &e, &f, cursor, true)?;
                 Some(format!("*#{},{},{}", point.x, point.y, point.z))
             } else {
                 crate::dyninput::complete(&e, &f, cursor, last)

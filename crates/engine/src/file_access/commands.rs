@@ -464,6 +464,7 @@ pub const NO_FILES: &[&str] = &[
     "ddptype",
     "rename",
     "dist",
+    "survey.calc",
     "id",
     "list",
     "area",

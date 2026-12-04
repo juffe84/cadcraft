@@ -188,6 +188,9 @@ fn route_ui_subsystems(app: &mut CadApp, id: &str, params: &Value) -> Option<Res
     if id == "tin.volumes" && params.is_null() {
         return Some(crate::earthwork::open(app));
     }
+    if id == "survey.calc" && params.is_null() {
+        return Some(crate::survey_calc::open(app));
+    }
     if let Some(r) = crate::wblock::route(app, id, params) {
         return Some(r);
     }

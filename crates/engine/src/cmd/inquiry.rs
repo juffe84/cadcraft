@@ -15,6 +15,7 @@ mod arcs;
 mod loops;
 mod regions;
 mod shapes;
+mod survey;
 mod usage;
 
 /// The inquiry commands: distances, points, listing, area, time and status, the drawing and
@@ -48,6 +49,12 @@ pub fn specs() -> Vec<CommandSpec> {
             .interactive(|_| Ok(Box::new(AreaM::default()))),
         CommandSpec::new("time", "Time", run_time).menu(&["Tools", "Inquiry", "Time"]).noundo(),
         CommandSpec::new("status", "Status", run_status).menu(&["Tools", "Inquiry", "Status"]).noundo(),
+        CommandSpec::new("survey.calc", "Baseline Calculation", survey::run)
+            .menu(&["Tools", "Inquiry", "Baseline Calculation"])
+            .alias(&["refcalc", "baselinecalc"])
+            .params(survey::PARAMS)
+            .transparent()
+            .interactive(|_| Ok(Box::new(survey::SurveyCalcM::default()))),
         CommandSpec::new("drawing.inspect", "Inspect Drawing", run_inspect).params("{entities?: bool, limit?: n}").noundo(),
         CommandSpec::new("entities", "Query Entities", run_entities)
             .params("{type?, layer?, selected?: bool (default false; true = current selection in active space), window?: [[x,y],[x,y]], crossing?: bool (default true; false = entirely inside), xdata?: true | \"APP\" | [\"APP\", …] (add each entity's extended data {\"APP\": [[code, value], …]}; a name also keeps only entities carrying that application's data), limit?, offset?} → {count (all matches), returned, offset, entities}")
