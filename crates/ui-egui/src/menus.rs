@@ -107,6 +107,7 @@ pub const UI_COMMANDS: &[(&str, &str, &[&str], Option<&str>)] = &[
     (crate::road_design::COMMAND, "Road Design...", &["Draw", "Terrain", "Road Design..."], None),
     (crate::surface_editor::COMMAND, "Surface Editor...", &["Draw", "Terrain", "Surface Editor..."], None),
     (crate::terrain_display::COMMAND, "Terrain Display...", &["View", "Terrain Display..."], None),
+    (crate::pile_vectorization::COMMAND, "Pile Vectorization...", &["Draw", "Terrain", "Pile Vectorization..."], None),
     ("ui.toggle.viewcube", "ViewCube", &["View", "ViewCube", "On"], None),
     ("ui.toggle.ucsicon", "UCS Icon", &["View", "UCS Icon", "On"], None),
     ("ui.toggle.ucsicon.origin", "UCS Icon at Origin", &["View", "UCS Icon", "Origin"], None),
@@ -184,6 +185,9 @@ fn route_ui_subsystems(app: &mut CadApp, id: &str, params: &Value) -> Option<Res
     }
     if id == crate::terrain_display::COMMAND {
         return Some(crate::terrain_display::open(app));
+    }
+    if id == crate::pile_vectorization::COMMAND {
+        return Some(crate::pile_vectorization::open(app));
     }
     if id == "tin.volumes" && params.is_null() {
         return Some(crate::earthwork::open(app));

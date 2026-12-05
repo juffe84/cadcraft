@@ -13,6 +13,7 @@ mod fillet;
 mod intersect;
 mod mat;
 mod nurbs;
+pub mod pile;
 pub mod region;
 mod spline;
 mod spline_fit;

@@ -73,6 +73,7 @@ mod orbit_gpu;
 pub mod os_window;
 pub mod palettes;
 pub mod parametric;
+mod pile_vectorization;
 pub mod plotstyles;
 pub mod quick;
 mod road_design;
@@ -439,6 +440,7 @@ pub struct CadApp {
     terrain_display_focus: bool,
     surface_editor: surface_editor::State,
     road_design: road_design::State,
+    pile_vectorization: pile_vectorization::State,
     /// A file dialog shown with [`Services::start_pick`]: its answer, and what to do with it.
     pending_pick: Option<PendingPick>,
     /// The startup update check and its prompt (desktop; [`updates_ui`]).
@@ -525,6 +527,7 @@ impl CadApp {
             terrain_display_focus: false,
             surface_editor: surface_editor::State::default(),
             road_design: road_design::State::default(),
+            pile_vectorization: pile_vectorization::State::default(),
             #[cfg(not(target_arch = "wasm32"))]
             updates_rt: updates_ui::Runtime::default(),
             pending_pick: None,

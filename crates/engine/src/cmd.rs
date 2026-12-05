@@ -34,6 +34,7 @@ pub(crate) use modify::Erased;
 mod modify2;
 mod mtext_opts;
 mod overkill;
+mod pile;
 mod pline_opts;
 pub mod plotstyle_folder;
 pub mod plotters;
@@ -204,6 +205,7 @@ pub fn command_specs() -> &'static [CommandSpec] {
         v.extend(annoscale::specs());
         v.extend(hatch::specs());
         v.extend(overkill::specs());
+        v.extend(pile::specs());
         v.extend(blocks::specs());
         v.extend(modify::specs());
         v.extend(draworder::specs());
