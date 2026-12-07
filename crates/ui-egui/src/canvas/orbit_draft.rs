@@ -126,6 +126,24 @@ pub(super) fn draw(
             && editor.is_none_or(|editor| !editor.contains(at))
             && painter.ctx().layer_id_at(at) == Some(response.layer_id)
     };
+    if crate::pile_vectorization::top_pick_pending(app) {
+        if hover.is_some_and(on_canvas) {
+            painter.ctx().set_cursor_icon(egui::CursorIcon::Crosshair);
+        }
+        if let Some(at) = steps.into_iter().find_map(|step| match step {
+            press::Step::Down(at, _) if on_canvas(at) => Some(at),
+            _ => None,
+        }) {
+            let accepts = |handle| !crate::pile_vectorization::is_top_pick_member(app, handle);
+            if let Some(position) = super::point_cloud::pick_visible_target(app, clouds, model, frame, at, 8.0, accepts) {
+                crate::pile_vectorization::finish_top_pick(app, position);
+            } else {
+                app.set_status(crate::i18n::t("No drawing or cloud point here. Pick another point for the pile top."));
+            }
+            painter.ctx().request_repaint();
+        }
+        return;
+    }
     for step in steps {
         if let press::Step::Down(at, mods) = step
             && on_canvas(at)

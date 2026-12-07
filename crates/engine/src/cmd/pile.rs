@@ -1,5 +1,5 @@
 //! Concrete pile recognition and editable five-line representations.
-use cadcraft_doc::{Drawing, EntityKind, Group, Line, Space};
+use cadcraft_doc::{Common, Drawing, EntityKind, Group, Handle, Line, Space};
 use cadcraft_geom::{Vec3, pile::Pile};
 use serde_json::{Value, json};
 
@@ -22,13 +22,14 @@ struct Record {
     faces: usize,
     rms: f64,
     estimated_bottom: bool,
+    color_support: Option<f64>,
 }
 
 pub(super) fn specs() -> [CommandSpec; 4] {
     [
         CommandSpec::new(DETECT, "Detect Concrete Piles", detect)
             .params(
-                "{width?: raw coordinate units, default physical width 350 mm; unitCode?: 0–24, raw coordinate INSUNITS (default: metres for a cloud-only LAS, else current drawing units)} → {piles:[{group,bottom,top,yaw,width,supportCount,supportedFaces,rms,estimatedBottom,handles,fitStatsAtInitialPose,alreadyPresent}]}",
+                "{width?: raw coordinate units, default physical width 350 mm; useColor?: bool, default true; unitCode?: 0–24, raw coordinate INSUNITS (default: metres for a cloud-only LAS, else current drawing units)} → {piles:[{group,bottom,top,yaw,width,supportCount,supportedFaces,rms,estimatedBottom,colorSupport?,handles,fitStatsAtInitialPose,alreadyPresent}]}",
             )
             .enabled(cloud_space),
         CommandSpec::new(PLACE, "Place Concrete Pile", place)
@@ -43,7 +44,7 @@ pub(super) fn specs() -> [CommandSpec; 4] {
 }
 
 fn model_space(s: &Session) -> std::result::Result<(), String> {
-    if s.state().is_ok_and(|state| state.space == Space::Model) { Ok(()) } else { Err("use model space".into()) }
+    if s.state().is_ok_and(|state| state.space == Space::Model && state.block_editor().is_none()) { Ok(()) } else { Err("use model space".into()) }
 }
 
 fn cloud_space(s: &Session) -> std::result::Result<(), String> {
@@ -99,16 +100,36 @@ fn number(p: &Value, key: &str, default: f64) -> Result<f64> {
     Ok(n)
 }
 
-fn record(pile: Pile, origin: Option<Pile>, support: usize, faces: usize, rms: f64, estimated_bottom: bool) -> Result<Record> {
+fn record(
+    pile: Pile,
+    origin: Option<Pile>,
+    support: usize,
+    faces: usize,
+    rms: f64,
+    estimated_bottom: bool,
+    color_support: Option<f64>,
+) -> Result<Record> {
     if !pile.width.is_finite() || pile.width <= 0.0 || pile.width > 1e12 || !pile.yaw.is_finite() || pile.frame().is_none() {
         return Err(bad("pile", "pile pose needs a positive width and distinct finite endpoints"));
     }
-    Ok(Record { pile, origin, support, faces, rms, estimated_bottom })
+    Ok(Record {
+        pile,
+        origin,
+        support,
+        faces,
+        rms,
+        estimated_bottom,
+        color_support: color_support.filter(|v| v.is_finite() && (0.0..=1.0).contains(v)),
+    })
 }
 
 fn payload(r: Record) -> Value {
-    json!({"bottom":[r.pile.bottom.x,r.pile.bottom.y,r.pile.bottom.z],"top":[r.pile.top.x,r.pile.top.y,r.pile.top.z],"yaw":r.pile.yaw,"width":r.pile.width,"supportCount":r.support,"supportedFaces":r.faces,"rms":r.rms,"estimatedBottom":r.estimated_bottom,
-        "origin":r.origin.map(|p|json!({"bottom":[p.bottom.x,p.bottom.y,p.bottom.z],"top":[p.top.x,p.top.y,p.top.z],"yaw":p.yaw,"width":p.width}))})
+    let mut value = json!({"bottom":[r.pile.bottom.x,r.pile.bottom.y,r.pile.bottom.z],"top":[r.pile.top.x,r.pile.top.y,r.pile.top.z],"yaw":r.pile.yaw,"width":r.pile.width,"supportCount":r.support,"supportedFaces":r.faces,"rms":r.rms,"estimatedBottom":r.estimated_bottom,
+        "origin":r.origin.map(|p|json!({"bottom":[p.bottom.x,p.bottom.y,p.bottom.z],"top":[p.top.x,p.top.y,p.top.z],"yaw":p.yaw,"width":p.width}))});
+    if let Some(support) = r.color_support {
+        value["colorSupport"] = json!(support);
+    }
+    value
 }
 
 fn parse_group(d: &Drawing, g: &Group) -> Option<Record> {
@@ -122,7 +143,16 @@ fn parse_group(d: &Drawing, g: &Group) -> Option<Record> {
     let faces = v.get("supportedFaces").and_then(Value::as_u64).unwrap_or(0) as usize;
     let rms = v.get("rms").and_then(Value::as_f64).unwrap_or(0.0);
     let origin = v.get("origin").and_then(parse_pile);
-    record(pile, origin, support, faces, rms, v.get("estimatedBottom").and_then(Value::as_bool).unwrap_or(false)).ok()
+    record(
+        pile,
+        origin,
+        support,
+        faces,
+        rms,
+        v.get("estimatedBottom").and_then(Value::as_bool).unwrap_or(false),
+        v.get("colorSupport").and_then(Value::as_f64),
+    )
+    .ok()
 }
 
 fn current_pose(d: &Drawing, g: &Group) -> Option<Pile> {
@@ -188,6 +218,7 @@ fn list(s: &mut Session, _: &Value) -> Result<Value> {
 fn detect(s: &mut Session, p: &Value) -> Result<Value> {
     let (code, commit_units) = unit_code(s.doc()?, p)?;
     let width = number(p, "width", default_width(code))?;
+    let use_color = p.get("useColor").map_or(Some(true), Value::as_bool).ok_or_else(|| bad(DETECT, "useColor must be a boolean"))?;
     if width <= 0.0 || width > 1e12 {
         return Err(bad(DETECT, "width must be positive and within the supported range"));
     }
@@ -198,7 +229,12 @@ fn detect(s: &mut Session, p: &Value) -> Result<Value> {
             format!("detection requires full-resolution points; this view retains {} of {} source points", cloud.points().len(), cloud.source_count),
         ));
     }
-    let found = cadcraft_geom::pile::detect(cloud.points().iter().map(|p| p.position), width).map_err(|e| bad(DETECT, e))?;
+    let found = if use_color && cloud.has_rgb {
+        let to_rgb8 = |channel: u16| if cloud.rgb_is_8_bit { channel.min(255) as u8 } else { (channel / 257).min(255) as u8 };
+        cadcraft_geom::pile::detect_colored(cloud.points().iter().map(|p| (p.position, p.rgb.map(to_rgb8))), width).map_err(|e| bad(DETECT, e))?
+    } else {
+        cadcraft_geom::pile::detect(cloud.points().iter().map(|p| p.position), width).map_err(|e| bad(DETECT, e))?
+    };
     if found.len() > MAX_PILES {
         return Err(bad(DETECT, format!("detection returned more than {MAX_PILES} piles")));
     }
@@ -211,13 +247,27 @@ fn detect(s: &mut Session, p: &Value) -> Result<Value> {
         d.groups.iter().filter_map(|g| parse_group(d, g).map(|r| (g.name.clone(), r, g.members.clone()))).collect::<Vec<_>>()
     };
     for detection in found {
-        if let Some((name, r, handles)) = existing.iter().find(|(_, old, _)| duplicate_candidate(*old, detection.pile)) {
-            let mut item = response(name, *r, handles);
+        if let Some(index) = existing.iter().position(|(_, old, _)| duplicate_candidate(*old, detection.pile)) {
+            let (name, mut r, handles) = existing[index].clone();
+            if r.origin.is_some() && detection.color_support.is_some() && r.color_support != detection.color_support {
+                r.color_support = detection.color_support;
+                persist_metadata(s.doc_mut()?, &handles, r, DETECT)?;
+                existing[index].1 = r;
+            }
+            let mut item = response(&name, r, &handles);
             item["alreadyPresent"] = json!(true);
             output.push(item);
             continue;
         }
-        let r = record(detection.pile, Some(detection.pile), detection.support, detection.faces, detection.rms, detection.estimated_bottom)?;
+        let r = record(
+            detection.pile,
+            Some(detection.pile),
+            detection.support,
+            detection.faces,
+            detection.rms,
+            detection.estimated_bottom,
+            detection.color_support,
+        )?;
         let name = create(s, r)?;
         let members = s.doc()?.groups.iter().find(|g| g.name == name).map(|g| g.members.clone()).unwrap_or_default();
         output.push(response(&name, r, &members));
@@ -235,6 +285,7 @@ fn place(s: &mut Session, p: &Value) -> Result<Value> {
         0,
         0.0,
         false,
+        None,
     )?;
     set_unit_code(s, code, commit_units)?;
     let name = create(s, r)?;
@@ -259,19 +310,33 @@ fn edit(s: &mut Session, p: &Value) -> Result<Value> {
         old.faces,
         old.rms,
         old.estimated_bottom,
+        old.color_support,
     )?;
     let lines = r.pile.lines().ok_or_else(|| bad(EDIT, "pile pose cannot produce linework"))?;
-    let handles = {
+    let (handles, old_lines, metadata) = {
         let d = s.doc()?;
         let g = d.groups.iter().find(|g| g.name.eq_ignore_ascii_case(&name)).ok_or_else(|| bad(EDIT, "pile group disappeared"))?;
-        if g.members.len() != 5 || g.members.iter().any(|h| !matches!(d.entity(*h).map(|e| &e.kind), Some(EntityKind::Line(_)))) {
+        if g.members.len() != 5 {
             return Err(bad(EDIT, "pile geometry has been changed; restore its five member lines before editing"));
         }
-        g.members.clone()
+        let mut old_lines = Vec::with_capacity(5);
+        for handle in &g.members {
+            let entity = d.entity(*handle).ok_or_else(|| bad(EDIT, "pile member line is missing"))?;
+            let EntityKind::Line(line) = &entity.kind else {
+                return Err(bad(EDIT, "pile geometry has been changed; restore its five member lines before editing"));
+            };
+            old_lines.push(line.clone());
+        }
+        let metadata = prepare_metadata(d, &g.members, r, EDIT)?;
+        (g.members.clone(), old_lines, metadata)
     };
     let d = s.doc_mut()?;
-    for (h, (a, b)) in handles.iter().zip(lines) {
+    for (((h, (a, b)), old_line), common) in handles.iter().zip(lines).zip(old_lines).zip(metadata) {
+        if old_line.a == a && old_line.b == b && d.entity(*h).is_some_and(|entity| entity.common == common) {
+            continue;
+        }
         d.modify_entity(*h, |e| {
+            e.common = common;
             if let EntityKind::Line(line) = &mut e.kind {
                 line.a = a;
                 line.b = b;
@@ -279,10 +344,6 @@ fn edit(s: &mut Session, p: &Value) -> Result<Value> {
         })
         .map_err(|e| bad(EDIT, e.to_string()))?;
     }
-    if let Some(g) = d.groups.iter_mut().find(|g| g.name.eq_ignore_ascii_case(&name)) {
-        g.description = description();
-    }
-    update_metadata(d, &handles, r)?;
     Ok(json!({"pile":response(&name,r,&handles)}))
 }
 
@@ -313,13 +374,27 @@ fn description() -> String {
     GROUP_PREFIX.trim_end().to_owned()
 }
 
-fn update_metadata(d: &mut Drawing, handles: &[cadcraft_doc::Handle], r: Record) -> Result<()> {
+fn prepare_metadata(d: &Drawing, handles: &[Handle], r: Record, command: &str) -> Result<Vec<Common>> {
     let data = payload(r).to_string();
-    for &handle in handles {
-        d.modify_entity(handle, |entity| {
-            cadcraft_doc::road::store_metadata(&mut entity.common, XDATA_APP, &data);
+    handles
+        .iter()
+        .map(|&handle| {
+            let entity = d.entity(handle).ok_or_else(|| bad(command, "pile member line is missing"))?;
+            let mut common = entity.common.clone();
+            if !cadcraft_doc::road::store_metadata(&mut common, XDATA_APP, &data) {
+                return Err(bad(command, "pile metadata could not be stored"));
+            }
+            Ok(common)
         })
-        .map_err(|error| bad(EDIT, error.to_string()))?;
+        .collect()
+}
+
+fn persist_metadata(d: &mut Drawing, handles: &[Handle], r: Record, command: &str) -> Result<()> {
+    let metadata = prepare_metadata(d, handles, r, command)?;
+    for (&handle, common) in handles.iter().zip(metadata) {
+        if d.entity(handle).is_some_and(|entity| entity.common != common) {
+            d.modify_entity(handle, |entity| entity.common = common).map_err(|error| bad(command, error.to_string()))?;
+        }
     }
     Ok(())
 }

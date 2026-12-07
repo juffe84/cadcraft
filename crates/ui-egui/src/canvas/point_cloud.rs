@@ -619,12 +619,24 @@ fn pick_target(
     cursor: egui::Pos2,
     radius: f32,
 ) -> Option<Vec3> {
+    let snapshot = root.map(|root| view(root, frame.bounds, app, false));
+    pick_visible_target(app, root.zip(snapshot.as_ref()), model, frame, cursor, radius, |_| true)
+}
+
+pub(super) fn pick_visible_target(
+    app: &CadApp,
+    clouds: super::orbit_draft::CloudLayers<'_>,
+    model: Option<&Model>,
+    frame: &OrbitFrame,
+    cursor: egui::Pos2,
+    radius: f32,
+    accepts: impl Fn(cadcraft_doc::Handle) -> bool,
+) -> Option<Vec3> {
     let size = app.session.settings.point_cloud_size;
-    let geometry = model.and_then(|model| model.pick(frame, cursor, radius));
-    let point = root.and_then(|root| {
-        let snapshot = view(root, frame.bounds, app, false);
+    let geometry = model.and_then(|model| model.pick_object_where(frame, cursor, radius, accepts)).map(|(_, position)| position);
+    let point = clouds.and_then(|(root, snapshot)| {
         let removed = removals(&app.session);
-        frame.pick_where(layers(&snapshot, root), cursor, 160_000, radius, size, |p| !removed.iter().any(|region| region.contains(p)))
+        frame.pick_where(layers(snapshot, root), cursor, 160_000, radius, size, |p| !removed.iter().any(|region| region.contains(p)))
     });
     match (geometry, point) {
         (Some(a), Some(b)) => {
@@ -683,6 +695,7 @@ pub(super) fn orbit(app: &mut CadApp, ui: &mut egui::Ui) {
     }
     let focused = response.has_focus();
     let lost_focus = response.lost_focus();
+    let pile_pick = crate::pile_vectorization::top_pick_pending(app);
     app.canvas.orbit_view_id = Some(response.id);
     let hovered = response.hovered() && !response.hover_pos().is_some_and(|at| app.canvas.over_viewport_tools(at));
     let (arrows, keyboard_pan, scroll, escape, fit, press, pointer) = ui.input(|input| {
@@ -692,7 +705,7 @@ pub(super) fn orbit(app: &mut CadApp, ui: &mut egui::Ui) {
             arrows,
             input.modifiers.shift,
             if hovered { input.smooth_scroll_delta.y } else { 0.0 },
-            (focused || lost_focus) && input.key_pressed(Key::Escape),
+            (focused || lost_focus || pile_pick) && input.key_pressed(Key::Escape),
             focused && input.key_pressed(Key::Home),
             input.pointer.button_pressed(PointerButton::Middle),
             input.pointer.interact_pos(),
@@ -700,7 +713,7 @@ pub(super) fn orbit(app: &mut CadApp, ui: &mut egui::Ui) {
     });
     if escape {
         ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Escape));
-        if crate::surface_editor::cancel_source_pick(app) {
+        if crate::pile_vectorization::cancel_top_pick(app) || crate::surface_editor::cancel_source_pick(app) {
             response.request_focus();
         } else if app.session.prompting() || !app.session.selection().is_empty() || super::cloud_selection::active(app) {
             crate::cmdline::escape(app);
@@ -740,7 +753,8 @@ pub(super) fn orbit(app: &mut CadApp, ui: &mut egui::Ui) {
     let mut updated = false;
     let mut hint = None;
     if press
-        && let Some(cursor) = pointer.filter(|p| rect.contains(*p) && !app.canvas.over_viewport_tools(*p))
+        && let Some(cursor) =
+            pointer.filter(|p| rect.contains(*p) && !app.canvas.over_viewport_tools(*p) && ui.ctx().layer_id_at(*p) == Some(response.layer_id))
         && let Some(pivot) = pick_target(app, root.as_ref(), model.as_ref(), &frame, cursor, 8.0)
     {
         // Changing the pivot must leave the picked point at the same pixel.
@@ -803,7 +817,7 @@ pub(super) fn orbit(app: &mut CadApp, ui: &mut egui::Ui) {
     painter.rect_filled(rect, 0.0, Tokens::get().canvas);
     let dragging = response.dragged_by(PointerButton::Middle) || response.dragged_by(PointerButton::Secondary);
     let can_select = !dragging && app.cmd.options.is_none();
-    let cloud_select = super::cloud_selection::input(app, &response, rect, &frame.camera, can_select);
+    let cloud_select = !pile_pick && super::cloud_selection::input(app, &response, rect, &frame.camera, can_select);
     let snapshot = root.as_ref().map(|root| detail_view(app, ui, (root, model.as_ref()), &frame, document, dragging, hint));
     if let Some(model) = &model {
         model.paint_images(&painter, &frame);
@@ -819,13 +833,15 @@ pub(super) fn orbit(app: &mut CadApp, ui: &mut egui::Ui) {
     if let Some(model) = &model {
         model.paint(&painter, &frame, crate::orbit_gpu::available(app.canvas.gpu));
     }
-    let source_pick = super::terrain_source::orbit(app, &response, &frame, model.as_ref(), shown, dragging, &painter);
+    let source_pick = !pile_pick && super::terrain_source::orbit(app, &response, &frame, model.as_ref(), shown, dragging, &painter);
     super::orbit_draft::draw(app, &painter, &frame, &response, model.as_ref(), shown, source_pick || dragging || cloud_select);
     crate::road_design::paint_preview(app, &painter, |p| project_source(&frame, p).map(|(pos, _)| pos));
     crate::junction::paint_preview(app, &painter, |p| project_source(&frame, p).map(|(pos, _)| pos));
     crate::surface_editor::paint_sources(app, &painter, |p| project_source(&frame, p).map(|(pos, _)| pos));
     super::elevations::paint(app, ui, &painter, None, |p| project_source(&frame, p).map(|(pos, _)| pos));
-    super::cloud_selection::draw(app, &painter, &response, rect);
+    if !pile_pick {
+        super::cloud_selection::draw(app, &painter, &response, rect);
+    }
 }
 
 pub(super) fn project_source(frame: &OrbitFrame, point: Vec3) -> Option<(Pos2, f64)> {

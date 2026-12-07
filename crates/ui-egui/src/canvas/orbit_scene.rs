@@ -202,15 +202,11 @@ impl Model {
         painter.extend(shapes.into_iter().map(|(_, shape)| shape));
     }
 
-    /// Real XYZ under the cursor, with perspective-correct interpolation on edges and faces.
-    pub fn pick(&self, frame: &OrbitFrame, cursor: Pos2, radius: f32) -> Option<Vec3> {
-        self.pick_object(frame, cursor, radius).map(|(_, point)| point)
-    }
-
     pub fn pick_object(&self, frame: &OrbitFrame, cursor: Pos2, radius: f32) -> Option<(Handle, Vec3)> {
         self.pick_object_where(frame, cursor, radius, |_| true)
     }
 
+    /// Real XYZ under the cursor, with perspective-correct interpolation on edges and faces.
     pub fn pick_object_where(&self, frame: &OrbitFrame, cursor: Pos2, radius: f32, accepts: impl Fn(Handle) -> bool) -> Option<(Handle, Vec3)> {
         let mut best: Option<(f32, f64, Handle, Vec3)> = None;
         let indices = self.pick_data.primitives.near(frame, cursor, radius).chain(self.pick_data.infinite.iter().copied());

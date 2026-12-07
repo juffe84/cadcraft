@@ -3,6 +3,8 @@ use std::collections::{HashMap, HashSet};
 
 use crate::Vec3;
 
+use super::color::ScanColor;
+
 const VOXEL: f64 = 0.095;
 const MAX_INPUT: usize = 3_000_000;
 const MAX_VOXELS: usize = 600_000;
@@ -27,6 +29,7 @@ impl Cell {
 pub(super) struct Cloud {
     pub origin: Vec3,
     samples: Vec<Vec3>,
+    colors: Vec<Option<ScanColor>>,
     voxels: HashMap<Cell, usize>,
     columns: HashMap<(i32, i32), Vec<usize>>,
     floors: HashMap<(i32, i32), f64>,
@@ -44,11 +47,20 @@ pub(super) struct Ground {
     pub normal: Vec3,
 }
 
+#[derive(Default)]
+struct Voxel {
+    position: Vec3,
+    count: usize,
+    rgb: [u32; 3],
+    colored: u32,
+}
+
 impl Cloud {
-    pub fn new(points: impl IntoIterator<Item = Vec3>, width: f64) -> Result<Self, &'static str> {
+    pub fn new(points: impl IntoIterator<Item = (Vec3, Option<[u8; 3]>)>, width: f64) -> Result<Self, &'static str> {
         let mut origin = None;
-        let mut buckets: HashMap<Cell, (Vec3, usize)> = HashMap::new();
-        for (i, p) in points.into_iter().enumerate() {
+        let mut buckets: HashMap<Cell, Voxel> = HashMap::new();
+        let mut has_color = false;
+        for (i, (p, rgb)) in points.into_iter().enumerate() {
             if i == MAX_INPUT {
                 return Err("The point cloud is too large for pile detection. Crop it to the pile area.");
             }
@@ -59,9 +71,16 @@ impl Cloud {
             if !p.is_finite() || p.x.abs().max(p.y.abs()).max(p.z.abs()) > 10_000_000.0 {
                 return Err("The point cloud extent is too large for the chosen pile width.");
             }
-            let entry = buckets.entry(Cell::at(p, VOXEL)).or_insert((Vec3::ZERO, 0));
-            entry.0 = entry.0 + p;
-            entry.1 += 1;
+            let entry = buckets.entry(Cell::at(p, VOXEL)).or_default();
+            entry.position = entry.position + p;
+            entry.count += 1;
+            if let Some(rgb) = rgb.filter(|c| *c != [0; 3]) {
+                for (sum, component) in entry.rgb.iter_mut().zip(rgb) {
+                    *sum += u32::from(component);
+                }
+                entry.colored += 1;
+                has_color = true;
+            }
             if buckets.len() > MAX_VOXELS {
                 return Err("The point cloud is too large for pile detection. Crop it to the pile area.");
             }
@@ -71,20 +90,32 @@ impl Cloud {
         let mut cloud = Self {
             origin: origin.unwrap_or_default(),
             samples: Vec::with_capacity(keys.len()),
+            colors: if has_color { Vec::with_capacity(keys.len()) } else { Vec::new() },
             voxels: HashMap::with_capacity(keys.len()),
             columns: HashMap::new(),
             floors: HashMap::new(),
         };
         for key in keys {
-            let (sum, n) = buckets[&key];
-            let p = sum * (n as f64).recip();
+            let voxel = &buckets[&key];
+            let p = voxel.position * (voxel.count as f64).recip();
             let i = cloud.samples.len();
             cloud.samples.push(p);
+            if has_color {
+                cloud.colors.push(ScanColor::from_voxel(voxel.rgb, voxel.colored));
+            }
             cloud.voxels.insert(key, i);
             cloud.columns.entry(column(p, 1.0)).or_default().push(i);
             cloud.floors.entry(column(p, 2.0)).and_modify(|z| *z = z.min(p.z)).or_insert(p.z);
         }
         Ok(cloud)
+    }
+
+    pub fn color_at(&self, point: Vec3) -> Option<ScanColor> {
+        if self.colors.is_empty() {
+            return None;
+        }
+        let index = *self.voxels.get(&Cell::at(point, VOXEL))?;
+        self.colors[index]
     }
 
     fn height(&self, p: Vec3) -> f64 {

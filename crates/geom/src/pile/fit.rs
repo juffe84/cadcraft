@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
 
+use super::color::ColorModel;
 use super::samples::{Cloud, Seed, bounds, centroid};
 use super::{Detection, Pile, frame, percentile};
 use crate::{PI, Vec3};
@@ -39,13 +40,14 @@ impl Pose {
 }
 
 pub(super) fn candidate(cloud: &Cloud, seed: &Seed) -> Result<Option<Detection>, &'static str> {
+    let color = ColorFit { cloud, model: ColorModel::learn(seed.points.iter().filter_map(|&p| cloud.color_at(p))) };
     let pose = initial(seed);
-    let mut best = fit_axis(cloud, seed, pose)?;
+    let mut best = fit_axis(&color, seed, pose)?;
     if seed.cap && seed.axis.z < 0.999 {
         // A broken cap may lean differently from the shaft. Check a vertical
         // starting axis independently and let the measured sides choose.
         let level = Pose::new(pose.center, Vec3::Z, pose.yaw);
-        if let Some(other) = fit_axis(cloud, seed, level)?
+        if let Some(other) = fit_axis(&color, seed, level)?
             && best.is_none_or(|old| score(other) > score(old))
         {
             best = Some(other);
@@ -66,10 +68,27 @@ pub(super) fn candidate(cloud: &Cloud, seed: &Seed) -> Result<Option<Detection>,
 
 fn score(d: Detection) -> f64 {
     let axis = (d.pile.top - d.pile.bottom).normalized();
-    d.support as f64 * (1.0 - 4.0 * d.rms).max(0.1) * axis.z.powi(3)
+    let color = d.color_support.map_or(1.0, |fraction| 0.8 + 0.2 * fraction);
+    d.support as f64 * (1.0 - 4.0 * d.rms).max(0.1) * axis.z.powi(3) * color
 }
 
-fn fit_axis(cloud: &Cloud, seed: &Seed, mut pose: Pose) -> Result<Option<Detection>, &'static str> {
+struct ColorFit<'a> {
+    cloud: &'a Cloud,
+    model: Option<ColorModel>,
+}
+
+impl ColorFit<'_> {
+    fn weight(&self, point: Vec3) -> f64 {
+        self.model.as_ref().and_then(|model| self.cloud.color_at(point).map(|sample| model.weight(sample))).unwrap_or(1.0)
+    }
+
+    fn agreement(&self, point: Vec3) -> Option<f64> {
+        Some(self.model.as_ref()?.agreement(self.cloud.color_at(point)?))
+    }
+}
+
+fn fit_axis(color: &ColorFit<'_>, seed: &Seed, mut pose: Pose) -> Result<Option<Detection>, &'static str> {
+    let cloud = color.cloud;
     let (low, high) = bounds(&seed.points, seed.hint);
     let axis = pose.axes()[2];
     let below = if seed.cap { 24.0 } else { 6.0 };
@@ -89,10 +108,10 @@ fn fit_axis(cloud: &Cloud, seed: &Seed, mut pose: Pose) -> Result<Option<Detecti
     } else {
         seed.points.clone()
     };
-    refine(&mut pose, &fit_points, seed, 0.20);
+    refine(&mut pose, &fit_points, seed, color, 0.20);
     let axis = pose.axes()[2];
     let cloud_points = cloud.around(pose.center, axis, low.z - below, high.z + if seed.cap { 0.4 } else { 5.0 }, 1.2)?;
-    let Some(initial) = measure(pose, &cloud_points, seed) else { return Ok(None) };
+    let Some(initial) = measure(pose, &cloud_points, seed, color) else { return Ok(None) };
     let ground = cloud.ground_at(initial.pile.bottom, axis)?;
     let above_ground = |p: &Vec3| ground.as_ref().is_none_or(|ground| (*p - ground.point).dot(ground.normal) > 0.13);
     let frame = pose.axes();
@@ -107,11 +126,11 @@ fn fit_axis(cloud: &Cloud, seed: &Seed, mut pose: Pose) -> Result<Option<Detecti
             along.contains(&p.z) && side(p).is_some_and(|(_, error)| error < 0.20)
         })
         .collect();
-    refine(&mut pose, &inliers, seed, 0.135);
+    refine(&mut pose, &inliers, seed, color, 0.135);
     let axis = pose.axes()[2];
     let mut cloud_points = cloud.around(pose.center, axis, low.z - below, high.z + if seed.cap { 0.4 } else { 5.0 }, 1.2)?;
     cloud_points.retain(above_ground);
-    let result = measure(pose, &cloud_points, seed);
+    let result = measure(pose, &cloud_points, seed, color);
     Ok(result.filter(|r| r.support >= initial.support * 3 / 5).or(Some(initial)))
 }
 
@@ -147,7 +166,7 @@ fn initial(seed: &Seed) -> Pose {
                     let (dx, dy) = (hi_x - lo_x, hi_y - lo_y);
                     dx * dy + 3.0 * ((dx - 1.04).max(0.0).powi(2) + (dy - 1.04).max(0.0).powi(2))
                 } else {
-                    side_cost(p, &seed.points, 0.23) + 0.002 * (a * a + b * b)
+                    side_cost(p, seed.points.iter().copied().map(|point| (point, 1.0)), 0.23) + 0.002 * (a * a + b * b)
                 };
                 if cost < loss {
                     loss = cost;
@@ -182,26 +201,25 @@ fn side(p: Vec3) -> Option<(usize, f64)> {
     }
 }
 
-fn side_cost(pose: Pose, points: &[Vec3], cutoff: f64) -> f64 {
+fn side_cost(pose: Pose, points: impl Iterator<Item = (Vec3, f64)>, cutoff: f64) -> f64 {
     let axes = pose.axes();
     let cutoff_sq = cutoff * cutoff;
-    points
-        .iter()
-        .map(|&p| {
-            let local = local(pose.center, axes, p);
-            side(local).map_or(cutoff_sq, |(_, e)| (e * e).min(cutoff_sq))
-        })
-        .sum::<f64>()
-        / points.len().max(1) as f64
+    let (error, total) = points.fold((0.0, 0.0), |(error, total), (p, weight)| {
+        let local = local(pose.center, axes, p);
+        let squared = side(local).map_or(cutoff_sq, |(_, e)| (e * e).min(cutoff_sq));
+        (error + squared * weight, total + weight)
+    });
+    error / total.max(1.0)
 }
 
-fn refine(pose: &mut Pose, points: &[Vec3], seed: &Seed, cutoff: f64) {
+fn refine(pose: &mut Pose, points: &[Vec3], seed: &Seed, color: &ColorFit<'_>, cutoff: f64) {
     if points.len() < 12 {
         return;
     }
     let [cx, cy, cz] = pose.axes();
     let start = *pose;
     let cap_center = start.center;
+    let weighted: Vec<_> = points.iter().map(|&p| (p, color.weight(p))).collect();
     let cost = |p: Pose| {
         let axes = p.axes();
         if axes[2].z < 0.76 {
@@ -215,7 +233,7 @@ fn refine(pose: &mut Pose, points: &[Vec3], seed: &Seed, cutoff: f64) {
         } else {
             0.0
         };
-        side_cost(p, points, cutoff) + anchor
+        side_cost(p, weighted.iter().copied(), cutoff) + anchor
     };
     let mut best = cost(*pose);
     for step in [0.10, 0.05, 0.025, 0.012, 0.006, 0.003, 0.0015] {
@@ -246,15 +264,16 @@ struct Hit {
     station: f64,
     face: Option<usize>,
     error: f64,
+    color_agreement: Option<f64>,
 }
 
-fn measure(pose: Pose, points: &[Vec3], seed: &Seed) -> Option<Detection> {
+fn measure(pose: Pose, points: &[Vec3], seed: &Seed, color: &ColorFit<'_>) -> Option<Detection> {
     let axes = pose.axes();
     let mut cap_z: Vec<_> = if seed.cap { seed.points.iter().map(|&p| (p - pose.center).dot(axes[2])).collect() } else { Vec::new() };
     let cap = seed.cap.then(|| percentile(&mut cap_z, 0.5));
     let mut bins: BTreeMap<i32, Bin> = BTreeMap::new();
-    for &p in points {
-        let p = local(pose.center, axes, p);
+    for &point in points {
+        let p = local(pose.center, axes, point);
         if cap.is_some_and(|z| p.z > z + 0.07) {
             continue;
         }
@@ -266,7 +285,7 @@ fn measure(pose: Pose, points: &[Vec3], seed: &Seed) -> Option<Detection> {
             // Samples at an edge constrain position, but cannot independently
             // establish that both adjacent faces were actually scanned.
             let face = (across.abs() < HALF - SIDE_TOLERANCE).then_some(face);
-            bin.hits.push(Hit { station: p.z, face, error });
+            bin.hits.push(Hit { station: p.z, face, error, color_agreement: color.agreement(point) });
         } else {
             bin.inside += 1;
         }
@@ -288,6 +307,8 @@ fn measure(pose: Pose, points: &[Vec3], seed: &Seed) -> Option<Detection> {
     let mut face_bins = [0; 4];
     let mut hits = Vec::new();
     let mut squared = 0.0;
+    let mut colored = 0;
+    let mut color_sum = 0.0;
     for (_, bin) in group {
         let mut faces = [0; 4];
         for hit in &bin.hits {
@@ -296,6 +317,10 @@ fn measure(pose: Pose, points: &[Vec3], seed: &Seed) -> Option<Detection> {
                 faces[face] += 1;
             }
             squared += hit.error * hit.error;
+            if let Some(agreement) = hit.color_agreement {
+                colored += 1;
+                color_sum += agreement;
+            }
         }
         for (total, count) in face_bins.iter_mut().zip(faces) {
             *total += usize::from(count >= 2);
@@ -312,6 +337,7 @@ fn measure(pose: Pose, points: &[Vec3], seed: &Seed) -> Option<Detection> {
         support: hits.len(),
         faces,
         rms: (squared / hits.len() as f64).sqrt(),
+        color_support: (colored >= 12).then(|| color_sum / colored as f64),
         estimated_bottom: false,
     })
 }

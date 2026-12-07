@@ -42,6 +42,7 @@ mod page_setup_paper_units;
 mod parameters_rename;
 mod pdf_import_dialog;
 mod pickdrag;
+mod pile_vectorization;
 mod press_first_clicks;
 mod properties_described;
 mod properties_units;

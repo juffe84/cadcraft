@@ -13,13 +13,13 @@ pub fn show(app: &mut CadApp, ctx: &egui::Context) {
     crate::attentry::show(app, ctx);
     crate::line_editor::show(app, ctx);
     crate::quick::quick_properties(app, ctx);
+    crate::pile_vectorization::show(app, ctx);
     if crate::road_design::detached(app) && app.ui.dialog.as_deref() != Some(crate::road_design::DIALOG) {
         let mut open = true;
         crate::road_design::dialog(app, ctx, &mut open);
     }
     let Some(d) = app.ui.dialog.clone() else {
         crate::terrain_display::restore_focus(ctx);
-        crate::pile_vectorization::restore_focus(ctx);
         return;
     };
     let mut open = true;
@@ -49,7 +49,6 @@ pub fn show(app: &mut CadApp, ctx: &egui::Context) {
         crate::road_design::DIALOG => crate::road_design::dialog(app, ctx, &mut open),
         crate::surface_editor::DIALOG => crate::surface_editor::dialog(app, ctx, &mut open),
         crate::terrain_display::DIALOG => crate::terrain_display::dialog(app, ctx, &mut open),
-        crate::pile_vectorization::DIALOG => crate::pile_vectorization::dialog(app, ctx, &mut open),
         "wblock" => crate::wblock::dialog(app, ctx, &mut open),
         "stylesmanager" => crate::plotstyles::dialog(app, ctx, &mut open),
         o if o == "options" || o.starts_with("options:") => crate::options::dialog(app, ctx, o, &mut open),

@@ -108,6 +108,7 @@ pub const UI_COMMANDS: &[(&str, &str, &[&str], Option<&str>)] = &[
     (crate::surface_editor::COMMAND, "Surface Editor...", &["Draw", "Terrain", "Surface Editor..."], None),
     (crate::terrain_display::COMMAND, "Terrain Display...", &["View", "Terrain Display..."], None),
     (crate::pile_vectorization::COMMAND, "Pile Vectorization...", &["Draw", "Terrain", "Pile Vectorization..."], None),
+    (crate::pile_vectorization::EDIT_COMMAND, "Edit Concrete Piles...", &["Modify", "Edit Concrete Piles..."], None),
     ("ui.toggle.viewcube", "ViewCube", &["View", "ViewCube", "On"], None),
     ("ui.toggle.ucsicon", "UCS Icon", &["View", "UCS Icon", "On"], None),
     ("ui.toggle.ucsicon.origin", "UCS Icon at Origin", &["View", "UCS Icon", "Origin"], None),
@@ -186,7 +187,7 @@ fn route_ui_subsystems(app: &mut CadApp, id: &str, params: &Value) -> Option<Res
     if id == crate::terrain_display::COMMAND {
         return Some(crate::terrain_display::open(app));
     }
-    if id == crate::pile_vectorization::COMMAND {
+    if matches!(id, crate::pile_vectorization::COMMAND | crate::pile_vectorization::EDIT_COMMAND) {
         return Some(crate::pile_vectorization::open(app));
     }
     if id == "tin.volumes" && params.is_null() {
@@ -794,6 +795,7 @@ pub fn tree(app: &CadApp) -> Vec<(String, Vec<Entry>)> {
                 crate::junction::COMMAND => crate::junction::available(app),
                 crate::road_design::COMMAND => crate::road_design::available(app),
                 crate::terrain_display::COMMAND | crate::surface_editor::COMMAND => crate::terrain_display::available(app),
+                crate::pile_vectorization::COMMAND | crate::pile_vectorization::EDIT_COMMAND => crate::pile_vectorization::available(app),
                 id if id.starts_with("ui.toggle.ucsicon") => app.session.doc().is_ok(),
                 _ => true,
             };
